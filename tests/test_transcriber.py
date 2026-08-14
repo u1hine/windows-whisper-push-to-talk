@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+import torch
 
 from push_to_talk.transcriber import WhisperTranscriber
 
@@ -49,6 +50,8 @@ def test_load_uses_only_cached_files_and_transcribes_in_chinese():
     transcriber.load()
 
     assert all(call[2]["local_files_only"] is True for call in calls)
+    assert calls[1][2]["dtype"] is torch.float32
+    assert "torch_dtype" not in calls[1][2]
     assert transcriber.transcribe(np.ones(16000, np.float32)) == "你好。"
     assert processor.call == {"sampling_rate": 16000, "return_tensors": "pt"}
     assert model.generated["language"] == "zh"

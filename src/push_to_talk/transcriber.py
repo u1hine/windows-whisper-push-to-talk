@@ -38,7 +38,7 @@ class WhisperTranscriber:
         self.processor = self.processor_factory(self.model_name, local_files_only=True)
         dtype = torch.float16 if self.selected_device == "cuda" else torch.float32
         self.model = self.model_factory(
-            self.model_name, local_files_only=True, torch_dtype=dtype
+            self.model_name, local_files_only=True, dtype=dtype
         ).to(self.selected_device)
 
     def transcribe(self, audio: np.ndarray) -> str:
