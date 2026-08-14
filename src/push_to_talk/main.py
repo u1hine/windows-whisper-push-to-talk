@@ -28,6 +28,13 @@ def _last_error(function: str) -> OSError:
     return OSError(ctypes.get_last_error(), f"{function} failed")
 
 
+def _format_error(error: BaseException) -> str:
+    if isinstance(error, BaseExceptionGroup):
+        details = "; ".join(_format_error(item) for item in error.exceptions)
+        return f"{error.message}：{details}"
+    return str(error)
+
+
 class WindowsConsoleQuitHandler:
     """Turn console shutdown notifications into a message-loop exit request."""
 
@@ -100,10 +107,19 @@ class RunningApp:
         self.console_handler = console_handler
         self._close_lock = Lock()
         self._closed = False
+        self._run_started = False
+        self._run_thread_id: int | None = None
 
     def run(self) -> None:
+        with self._close_lock:
+            if self._closed:
+                raise RuntimeError("application is closed")
+            if self._run_started:
+                raise RuntimeError("application has already been run")
+            self._run_started = True
+            self._run_thread_id = get_native_id()
         self.hook.install()
-        self.console_handler.install(get_native_id())
+        self.console_handler.install(self._run_thread_id)
         self.view.show("准备就绪")
         self.hook.run_message_loop()
 
@@ -182,10 +198,22 @@ def build_app(config: AppConfig) -> RunningApp:
             view=view,
             console_handler=console_handler,
         )
-    except BaseException:
-        recorder.close()
+    except BaseException as construction_error:
+        cleanup_errors: list[BaseException] = []
+        cleanup: list[Callable[[], object]] = [recorder.close]
         if executor is not None:
-            executor.shutdown(wait=True, cancel_futures=True)
+            cleanup.append(
+                lambda: executor.shutdown(wait=True, cancel_futures=True)
+            )
+        for operation in cleanup:
+            try:
+                operation()
+            except BaseException as cleanup_error:
+                cleanup_errors.append(cleanup_error)
+        if cleanup_errors:
+            raise construction_error from BaseExceptionGroup(
+                "应用构造失败后的清理错误", cleanup_errors
+            )
         raise
 
 
@@ -194,18 +222,22 @@ def main(
     app_factory: Callable[[AppConfig], RunningApp] = build_app,
 ) -> int:
     app = None
+    exit_code = 0
     try:
         app = app_factory(parse_args(None if argv is None else list(argv)))
         app.run()
-        return 0
     except KeyboardInterrupt:
-        return 0
+        exit_code = 0
     except Exception as exc:
         print(f"启动失败：{exc}", file=sys.stderr)
-        return 1
+        exit_code = 1
     finally:
         if app is not None:
-            app.close()
+            try:
+                app.close()
+            except BaseException as exc:
+                print(f"清理失败：{_format_error(exc)}", file=sys.stderr)
+    return exit_code
 
 
 if __name__ == "__main__":

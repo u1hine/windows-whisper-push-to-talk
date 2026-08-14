@@ -81,10 +81,25 @@ class PushToTalkController:
         try:
             self.submit(self._stop_and_transcribe)
         except Exception as exc:
+            cleanup_errors: list[Exception] = []
+            try:
+                self.recorder.stop()
+            except Exception as stop_error:
+                cleanup_errors.append(stop_error)
+                close = getattr(self.recorder, "close", None)
+                if close is not None:
+                    try:
+                        close()
+                    except Exception as close_error:
+                        cleanup_errors.append(close_error)
             with self._lock:
                 if self.state is ControllerState.TRANSCRIBING:
                     self.state = ControllerState.READY
-            self.view.show("错误", str(exc))
+            detail = str(exc)
+            if cleanup_errors:
+                failures = "; ".join(str(error) for error in cleanup_errors)
+                detail = f"{detail}；录音清理失败：{failures}"
+            self.view.show("错误", detail)
         return True
 
     def _stop_and_transcribe(self) -> None:

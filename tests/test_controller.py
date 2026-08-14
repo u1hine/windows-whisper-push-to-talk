@@ -153,8 +153,40 @@ def test_submit_failure_recovers_to_ready_and_reports_error():
     controller.space_down()
     controller.hold_elapsed()
     controller.space_up()
+    assert recorder.calls == ["start", "stop"]
     assert controller.state is ControllerState.READY
     assert view.states[-1] == ("错误", "executor closed")
+
+
+def test_submit_failure_falls_back_to_close_when_stop_cleanup_fails():
+    recorder, injector, view = Recorder(), Injector(), View()
+
+    def fail_stop():
+        recorder.calls.append("stop")
+        raise RuntimeError("stop failed")
+
+    def close():
+        recorder.calls.append("close")
+
+    recorder.stop = fail_stop
+    recorder.close = close
+
+    def reject(_fn):
+        raise RuntimeError("executor closed")
+
+    controller = PushToTalkController(
+        recorder, Transcriber(), injector, view, reject
+    )
+    controller.space_down()
+    controller.hold_elapsed()
+    controller.space_up()
+
+    assert recorder.calls == ["start", "stop", "close"]
+    assert controller.state is ControllerState.READY
+    assert view.states[-1] == (
+        "错误",
+        "executor closed；录音清理失败：stop failed",
+    )
 
 
 def test_recorder_start_error_returns_to_ready_and_reports_error():
