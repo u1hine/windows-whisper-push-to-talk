@@ -213,22 +213,19 @@ class HoldGate:
 
     def _finish_in_flight(self) -> None:
         callback_error: BaseException | None = None
-        try:
-            while True:
-                with self._condition:
-                    callbacks, self._after_idle = self._after_idle, []
-                    if not callbacks:
-                        break
-                for callback in callbacks:
-                    try:
-                        callback()
-                    except BaseException as exc:
-                        if callback_error is None:
-                            callback_error = exc
-        finally:
+        while True:
             with self._condition:
-                self._in_flight -= 1
-                self._condition.notify_all()
+                callbacks, self._after_idle = self._after_idle, []
+                if not callbacks:
+                    self._in_flight -= 1
+                    self._condition.notify_all()
+                    break
+            for callback in callbacks:
+                try:
+                    callback()
+                except BaseException as exc:
+                    if callback_error is None:
+                        callback_error = exc
         if callback_error is not None:
             raise callback_error
 

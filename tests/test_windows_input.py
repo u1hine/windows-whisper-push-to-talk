@@ -1,5 +1,5 @@
 import ctypes
-from threading import Event, Lock, Thread, get_native_id
+from threading import Event, Lock, Thread, get_ident, get_native_id
 
 import pytest
 
@@ -119,6 +119,59 @@ def test_key_up_does_not_wait_for_an_in_flight_hold_callback():
         key_up_thread.join(timeout=1)
     assert not hold_thread.is_alive()
     assert not key_up_thread.is_alive()
+
+
+def test_idle_transition_cannot_lose_a_concurrent_deferred_callback():
+    gap_open = Event()
+    close_gap = Event()
+
+    class PausingCondition:
+        def __init__(self, condition):
+            self.condition = condition
+            self.armed = False
+            self.target_thread = None
+
+        def __enter__(self):
+            return self.condition.__enter__()
+
+        def __exit__(self, *args):
+            result = self.condition.__exit__(*args)
+            if self.armed and get_ident() == self.target_thread:
+                self.armed = False
+                gap_open.set()
+                assert close_gap.wait(timeout=1)
+            return result
+
+        def wait(self):
+            return self.condition.wait()
+
+        def notify_all(self):
+            self.condition.notify_all()
+
+    callback_calls = []
+    gate = HoldGate(10_000, lambda: setattr(condition, "armed", True))
+    condition = PausingCondition(gate._condition)
+    gate._condition = condition
+    gate.key_down()
+
+    def fire_hold():
+        condition.target_thread = get_ident()
+        gate.fire_for_test()
+
+    hold_thread = Thread(target=fire_hold)
+    hold_thread.start()
+    assert gap_open.wait(timeout=1)
+
+    gate.key_up()
+    deferred = gate.defer_until_idle(lambda: callback_calls.append("up"))
+    if not deferred:
+        callback_calls.append("up")
+    close_gap.set()
+    hold_thread.join(timeout=1)
+
+    assert not hold_thread.is_alive()
+    assert callback_calls == ["up"]
+    gate.wait_for_idle()
 
 
 def test_uninstall_waits_for_in_flight_hold_before_removing_hook():
