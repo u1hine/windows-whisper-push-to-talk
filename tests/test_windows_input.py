@@ -4,6 +4,7 @@ from threading import Event, Thread, get_native_id
 import pytest
 
 from push_to_talk import windows_input
+from push_to_talk.controller import PushToTalkController
 from push_to_talk.windows_input import (
     INJECTED_MARKER,
     HoldGate,
@@ -89,7 +90,7 @@ def test_hold_gate_ignores_a_cancelled_timer_after_a_new_press(monkeypatch):
     assert callbacks == ["hold"]
 
 
-def test_key_up_waits_for_an_in_flight_hold_callback():
+def test_key_up_does_not_wait_for_an_in_flight_hold_callback():
     callback_started = Event()
     release_callback = Event()
     key_up_finished = Event()
@@ -111,7 +112,7 @@ def test_key_up_waits_for_an_in_flight_hold_callback():
     key_up_thread = Thread(target=release_key)
     key_up_thread.start()
     try:
-        assert not key_up_finished.wait(timeout=0.05)
+        assert key_up_finished.wait(timeout=0.05)
     finally:
         release_callback.set()
         hold_thread.join(timeout=1)
@@ -123,13 +124,20 @@ def test_key_up_waits_for_an_in_flight_hold_callback():
 def test_uninstall_waits_for_in_flight_hold_before_removing_hook():
     hold_started = Event()
     release_hold = Event()
+    hold_finished = Event()
 
     class BlockingHoldController(Controller):
         def hold_elapsed(self):
             hold_started.set()
-            assert release_hold.wait(timeout=1)
+            try:
+                assert release_hold.wait(timeout=1)
+            finally:
+                hold_finished.set()
 
     user32 = FakeUser32()
+    user32.UnhookWindowsHookEx.implementation = (
+        lambda _hook: int(hold_finished.is_set())
+    )
     hook = WindowsKeyboardHook(
         BlockingHoldController(), hold_ms=10_000, user32=user32
     )
@@ -140,18 +148,42 @@ def test_uninstall_waits_for_in_flight_hold_before_removing_hook():
     hold_thread = Thread(target=hook.hold_gate.fire_for_test)
     hold_thread.start()
     assert hold_started.wait(timeout=1)
-    uninstall_thread = Thread(target=hook.uninstall)
-    uninstall_thread.start()
-    try:
-        assert not user32.UnhookWindowsHookEx.calls
-    finally:
-        release_hold.set()
-        hold_thread.join(timeout=1)
-        uninstall_thread.join(timeout=1)
 
+    def release_in_flight_hold():
+        release_hold.set()
+
+    release_thread = Thread(target=release_in_flight_hold)
+    release_thread.start()
+    hook.uninstall()
+    hold_thread.join(timeout=1)
+    release_thread.join(timeout=1)
     assert not hold_thread.is_alive()
-    assert not uninstall_thread.is_alive()
+    assert not release_thread.is_alive()
     assert len(user32.UnhookWindowsHookEx.calls) == 1
+
+
+def test_uninstall_must_run_on_installing_thread():
+    user32 = FakeUser32()
+    hook = WindowsKeyboardHook(Controller(), hold_ms=300, user32=user32)
+    hook.install()
+    errors = []
+
+    def uninstall_on_another_thread():
+        try:
+            hook.uninstall()
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = Thread(target=uninstall_on_another_thread)
+    thread.start()
+    thread.join(timeout=1)
+
+    assert not thread.is_alive()
+    assert len(errors) == 1
+    assert isinstance(errors[0], RuntimeError)
+    assert "installing thread" in str(errors[0])
+    assert user32.UnhookWindowsHookEx.calls == []
+    hook.uninstall()
 
 
 class FakeFunction:
@@ -487,4 +519,66 @@ def test_hold_exception_uses_the_same_visible_error_channel():
         hook.run_message_loop()
 
     assert str(caught.value.__cause__) == "hold failed"
+    hook.uninstall()
+
+
+def test_post_thread_message_failure_is_preserved_with_callback_error():
+    class FailingController(Controller):
+        def space_down(self):
+            raise RuntimeError("controller failed")
+
+    user32 = FakeUser32()
+
+    def fail_to_wake(*_args):
+        ctypes.set_last_error(1816)
+        return 0
+
+    user32.PostThreadMessageW.implementation = fail_to_wake
+    hook = WindowsKeyboardHook(FailingController(), hold_ms=300, user32=user32)
+    hook.install()
+    callback = user32.SetWindowsHookExW.calls[0][1]
+
+    assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 77
+    with pytest.raises(RuntimeError, match="hook callback failed") as caught:
+        hook.run_message_loop()
+
+    assert "PostThreadMessageW failed" in str(caught.value.__cause__)
+    hook.uninstall()
+
+
+def test_hook_integrates_with_real_push_to_talk_controller_for_quick_tap():
+    class Recorder:
+        def start(self):
+            pass
+
+    class Injector:
+        def __init__(self):
+            self.text = []
+
+        def type_text(self, text):
+            self.text.append(text)
+
+    class Transcriber:
+        def transcribe(self, _audio):
+            return ""
+
+    class View:
+        def show(self, _state, _detail=None):
+            pass
+
+    recorder = Recorder()
+    injector = Injector()
+    transcriber = Transcriber()
+    view = View()
+    controller = PushToTalkController(
+        recorder, transcriber, injector, view, lambda function: function()
+    )
+    user32 = FakeUser32()
+    hook = WindowsKeyboardHook(controller, hold_ms=10_000, user32=user32)
+    hook.install()
+    callback = user32.SetWindowsHookExW.calls[0][1]
+
+    assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 1
+    assert call_hook(callback, 0x0101, keyboard_event(0x20)) == 1
+    assert injector.text == [" "]
     hook.uninstall()

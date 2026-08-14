@@ -3,7 +3,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
-from threading import Lock, Timer, get_native_id
+from threading import Condition, Lock, Timer, get_native_id
 from typing import Callable, Protocol
 
 
@@ -184,10 +184,11 @@ class HoldGate:
         self._fired = False
         self._generation = 0
         self._timer: Timer | None = None
-        self._lock = Lock()
+        self._in_flight = 0
+        self._condition = Condition()
 
     def key_down(self) -> None:
-        with self._lock:
+        with self._condition:
             if self._down:
                 return
             self._down = True
@@ -199,24 +200,35 @@ class HoldGate:
             self._timer.start()
 
     def _fire(self, generation: int) -> None:
-        with self._lock:
+        with self._condition:
             if not self._down or self._fired or generation != self._generation:
                 return
             self._fired = True
+            self._in_flight += 1
+        try:
             self.on_hold()
+        finally:
+            with self._condition:
+                self._in_flight -= 1
+                self._condition.notify_all()
 
     def fire_for_test(self) -> None:
-        with self._lock:
+        with self._condition:
             generation = self._generation
         self._fire(generation)
 
     def key_up(self) -> None:
-        with self._lock:
+        with self._condition:
             self._down = False
             self._generation += 1
             timer, self._timer = self._timer, None
         if timer is not None:
             timer.cancel()
+
+    def wait_for_idle(self) -> None:
+        with self._condition:
+            while self._in_flight:
+                self._condition.wait()
 
 
 class WindowsTextInjector:
@@ -296,9 +308,12 @@ class WindowsKeyboardHook:
     def uninstall(self) -> None:
         if self._hook_handle is None:
             return
+        if self._install_thread_id != get_native_id():
+            raise RuntimeError("hook must be uninstalled on the installing thread")
 
         space_was_down = self._space_is_down
         self.hold_gate.key_up()
+        self.hold_gate.wait_for_idle()
         ctypes.set_last_error(0)
         if not self._user32.UnhookWindowsHookEx(self._hook_handle):
             if space_was_down:
@@ -332,10 +347,15 @@ class WindowsKeyboardHook:
             if self._callback_error is not None:
                 return
             self._callback_error = error
-        if self._install_thread_id is not None:
-            self._user32.PostThreadMessageW(
-                self._install_thread_id, _WM_HOOK_ERROR, 0, 0
-            )
+            if self._install_thread_id is not None:
+                ctypes.set_last_error(0)
+                if not self._user32.PostThreadMessageW(
+                    self._install_thread_id, _WM_HOOK_ERROR, 0, 0
+                ):
+                    self._callback_error = BaseExceptionGroup(
+                        "PostThreadMessageW failed while reporting hook error",
+                        [error, _last_error("PostThreadMessageW")],
+                    )
 
     def _hook_proc(self, code: int, w_param: int, l_param: int) -> int:
         if code != 0 or not l_param:
