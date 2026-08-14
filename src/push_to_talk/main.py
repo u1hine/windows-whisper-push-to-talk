@@ -237,6 +237,7 @@ def main(
                 app.close()
             except BaseException as exc:
                 print(f"清理失败：{_format_error(exc)}", file=sys.stderr)
+                exit_code = 1
     return exit_code
 
 

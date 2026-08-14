@@ -37,11 +37,11 @@ def test_startup_error_is_printed_and_returns_nonzero(capsys):
 @pytest.mark.parametrize(
     ("run_error", "expected_code", "expected_run_message"),
     [
-        (KeyboardInterrupt(), 0, None),
+        (KeyboardInterrupt(), 1, None),
         (RuntimeError("消息循环失败"), 1, "消息循环失败"),
     ],
 )
-def test_main_reports_cleanup_error_without_overriding_exit_code(
+def test_main_cleanup_failure_returns_nonzero_and_preserves_run_error(
     run_error, expected_code, expected_run_message, capsys
 ):
     class App:
@@ -58,6 +58,18 @@ def test_main_reports_cleanup_error_without_overriding_exit_code(
         assert expected_run_message in error_output
 
 
+def test_main_returns_nonzero_when_normal_run_has_cleanup_failure(capsys):
+    class App:
+        def run(self):
+            pass
+
+        def close(self):
+            raise RuntimeError("钩子清理失败")
+
+    assert main([], app_factory=lambda _config: App()) == 1
+    assert "清理失败：钩子清理失败" in capsys.readouterr().err
+
+
 def test_main_reports_individual_errors_from_cleanup_group(capsys):
     class App:
         def run(self):
@@ -69,7 +81,7 @@ def test_main_reports_individual_errors_from_cleanup_group(capsys):
                 [OSError("UnhookWindowsHookEx failed"), RuntimeError("stream failed")],
             )
 
-    assert main([], app_factory=lambda _config: App()) == 0
+    assert main([], app_factory=lambda _config: App()) == 1
     error_output = capsys.readouterr().err
     assert "UnhookWindowsHookEx failed" in error_output
     assert "stream failed" in error_output

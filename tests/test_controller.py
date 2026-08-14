@@ -189,6 +189,71 @@ def test_submit_failure_falls_back_to_close_when_stop_cleanup_fails():
     )
 
 
+def test_submit_failure_stops_controller_when_stop_and_close_both_fail():
+    recorder, injector, view = Recorder(), Injector(), View()
+
+    def fail_stop():
+        recorder.calls.append("stop")
+        raise RuntimeError("stop failed")
+
+    def fail_close():
+        recorder.calls.append("close")
+        raise RuntimeError("close failed")
+
+    recorder.stop = fail_stop
+    recorder.close = fail_close
+
+    def reject(_fn):
+        raise RuntimeError("executor closed")
+
+    controller = PushToTalkController(
+        recorder, Transcriber(), injector, view, reject
+    )
+    controller.space_down()
+    controller.hold_elapsed()
+    controller.space_up()
+
+    assert recorder.calls == ["start", "stop", "close"]
+    assert controller.state is ControllerState.STOPPING
+    assert view.states[-1] == (
+        "错误",
+        "executor closed；致命清理错误：无法确认录音资源已释放（stop failed; close failed）",
+    )
+
+    controller.space_down()
+    controller.hold_elapsed()
+    controller.space_up()
+    assert recorder.calls == ["start", "stop", "close"]
+    assert injector.text == []
+
+
+def test_submit_failure_stops_controller_when_stop_fails_without_close():
+    recorder, injector, view = Recorder(), Injector(), View()
+
+    def fail_stop():
+        recorder.calls.append("stop")
+        raise RuntimeError("stop failed")
+
+    recorder.stop = fail_stop
+
+    def reject(_fn):
+        raise RuntimeError("executor closed")
+
+    controller = PushToTalkController(
+        recorder, Transcriber(), injector, view, reject
+    )
+    controller.space_down()
+    controller.hold_elapsed()
+    controller.space_up()
+
+    assert recorder.calls == ["start", "stop"]
+    assert controller.state is ControllerState.STOPPING
+    assert view.states[-1] == (
+        "错误",
+        "executor closed；致命清理错误：无法确认录音资源已释放（stop failed; recorder 未提供 close()）",
+    )
+
+
 def test_recorder_start_error_returns_to_ready_and_reports_error():
     recorder, injector, view = Recorder(), Injector(), View()
 

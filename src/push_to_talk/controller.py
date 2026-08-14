@@ -81,23 +81,35 @@ class PushToTalkController:
         try:
             self.submit(self._stop_and_transcribe)
         except Exception as exc:
-            cleanup_errors: list[Exception] = []
+            cleanup_errors: list[str] = []
+            recorder_released = False
             try:
                 self.recorder.stop()
+                recorder_released = True
             except Exception as stop_error:
-                cleanup_errors.append(stop_error)
+                cleanup_errors.append(str(stop_error))
                 close = getattr(self.recorder, "close", None)
-                if close is not None:
+                if close is None:
+                    cleanup_errors.append("recorder 未提供 close()")
+                else:
                     try:
                         close()
+                        recorder_released = True
                     except Exception as close_error:
-                        cleanup_errors.append(close_error)
+                        cleanup_errors.append(str(close_error))
             with self._lock:
-                if self.state is ControllerState.TRANSCRIBING:
+                if not recorder_released:
+                    self.state = ControllerState.STOPPING
+                elif self.state is ControllerState.TRANSCRIBING:
                     self.state = ControllerState.READY
             detail = str(exc)
-            if cleanup_errors:
-                failures = "; ".join(str(error) for error in cleanup_errors)
+            failures = "; ".join(cleanup_errors)
+            if not recorder_released:
+                detail = (
+                    f"{detail}；致命清理错误："
+                    f"无法确认录音资源已释放（{failures}）"
+                )
+            elif cleanup_errors:
                 detail = f"{detail}；录音清理失败：{failures}"
             self.view.show("错误", detail)
         return True
