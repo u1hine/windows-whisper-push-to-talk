@@ -72,23 +72,42 @@ class PushToTalkController:
                 return True
             if self.state is not ControllerState.RECORDING:
                 return True
-            audio = self.recorder.stop()
             self.state = ControllerState.TRANSCRIBING
-        self.submit(lambda: self._transcribe(audio))
+        try:
+            self.submit(self._stop_and_transcribe)
+        except Exception as exc:
+            with self._lock:
+                if self.state is ControllerState.TRANSCRIBING:
+                    self.state = ControllerState.READY
+            self.view.show("错误", str(exc))
         return True
+
+    def _stop_and_transcribe(self) -> None:
+        try:
+            audio = self.recorder.stop()
+            with self._lock:
+                if self.state is ControllerState.STOPPING:
+                    return
+            self._transcribe(audio)
+        except Exception as exc:
+            self.view.show("错误", str(exc))
+        finally:
+            with self._lock:
+                if self.state is ControllerState.TRANSCRIBING:
+                    self.state = ControllerState.READY
 
     def _transcribe(self, audio: np.ndarray) -> None:
         try:
             self.view.show("正在识别")
             text = self.transcriber.transcribe(audio).strip()
-            if text:
-                self.injector.type_text(text)
-            self.view.show("准备就绪", text or "未识别到文字")
+            with self._lock:
+                if self.state is ControllerState.STOPPING:
+                    return
+                if text:
+                    self.injector.type_text(text)
+                self.view.show("准备就绪", text or "未识别到文字")
         except Exception as exc:
             self.view.show("错误", str(exc))
-        finally:
-            with self._lock:
-                self.state = ControllerState.READY
 
     def close(self) -> None:
         with self._lock:
