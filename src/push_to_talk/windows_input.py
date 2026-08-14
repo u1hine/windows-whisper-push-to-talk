@@ -3,7 +3,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
-from threading import Lock, Timer
+from threading import Lock, Timer, get_native_id
 from typing import Callable, Protocol
 
 
@@ -20,6 +20,9 @@ LLKHF_INJECTED = 0x10
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
+
+_PM_NOREMOVE = 0x0000
+_WM_HOOK_ERROR = 0x8001
 
 _ULONG_PTR = wintypes.WPARAM
 _LRESULT = ctypes.c_ssize_t
@@ -132,6 +135,21 @@ def _configure_user32(user32) -> None:
         wintypes.UINT,
     )
     user32.GetMessageW.restype = wintypes.BOOL
+    user32.PeekMessageW.argtypes = (
+        ctypes.POINTER(wintypes.MSG),
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.UINT,
+        wintypes.UINT,
+    )
+    user32.PeekMessageW.restype = wintypes.BOOL
+    user32.PostThreadMessageW.argtypes = (
+        wintypes.DWORD,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+    )
+    user32.PostThreadMessageW.restype = wintypes.BOOL
     user32.TranslateMessage.argtypes = (ctypes.POINTER(wintypes.MSG),)
     user32.TranslateMessage.restype = wintypes.BOOL
     user32.DispatchMessageW.argtypes = (ctypes.POINTER(wintypes.MSG),)
@@ -185,7 +203,7 @@ class HoldGate:
             if not self._down or self._fired or generation != self._generation:
                 return
             self._fired = True
-        self.on_hold()
+            self.on_hold()
 
     def fire_for_test(self) -> None:
         with self._lock:
@@ -246,22 +264,30 @@ class WindowsKeyboardHook:
             if module_handle is None and uses_system_user32
             else module_handle
         )
-        self.hold_gate = HoldGate(hold_ms, controller.hold_elapsed)
+        self.hold_gate = HoldGate(hold_ms, self._guarded_hold_elapsed)
         self._hook_handle = None
         self.callback = None
         self._space_is_down = False
+        self._install_thread_id: int | None = None
         self._callback_error: BaseException | None = None
+        self._error_lock = Lock()
 
     def install(self) -> None:
         if self._hook_handle is not None:
             return
 
+        self._install_thread_id = get_native_id()
+        message = wintypes.MSG()
+        self._user32.PeekMessageW(
+            ctypes.byref(message), None, 0, 0, _PM_NOREMOVE
+        )
         callback = _LOW_LEVEL_KEYBOARD_PROC(self._guarded_hook_proc)
         ctypes.set_last_error(0)
         hook_handle = self._user32.SetWindowsHookExW(
             WH_KEYBOARD_LL, callback, self._module_handle, 0
         )
         if not hook_handle:
+            self._install_thread_id = None
             raise _last_error("SetWindowsHookExW")
 
         self.callback = callback
@@ -271,11 +297,14 @@ class WindowsKeyboardHook:
         if self._hook_handle is None:
             return
 
+        space_was_down = self._space_is_down
+        self.hold_gate.key_up()
         ctypes.set_last_error(0)
         if not self._user32.UnhookWindowsHookEx(self._hook_handle):
+            if space_was_down:
+                self.hold_gate.key_down()
             raise _last_error("UnhookWindowsHookEx")
 
-        self.hold_gate.key_up()
         self._space_is_down = False
         self._hook_handle = None
         self.callback = None
@@ -289,8 +318,24 @@ class WindowsKeyboardHook:
         try:
             return self._hook_proc(code, w_param, l_param)
         except BaseException as exc:
-            self._callback_error = exc
+            self._report_callback_error(exc)
             return self._call_next(code, w_param, l_param)
+
+    def _guarded_hold_elapsed(self) -> None:
+        try:
+            self._controller.hold_elapsed()
+        except BaseException as exc:
+            self._report_callback_error(exc)
+
+    def _report_callback_error(self, error: BaseException) -> None:
+        with self._error_lock:
+            if self._callback_error is not None:
+                return
+            self._callback_error = error
+        if self._install_thread_id is not None:
+            self._user32.PostThreadMessageW(
+                self._install_thread_id, _WM_HOOK_ERROR, 0, 0
+            )
 
     def _hook_proc(self, code: int, w_param: int, l_param: int) -> int:
         if code != 0 or not l_param:
@@ -314,6 +359,8 @@ class WindowsKeyboardHook:
             return 1
 
         if w_param in (WM_KEYUP, WM_SYSKEYUP):
+            if not self._space_is_down:
+                return self._call_next(code, w_param, l_param)
             self.hold_gate.key_up()
             self._space_is_down = False
             self._controller.space_up()
@@ -322,12 +369,20 @@ class WindowsKeyboardHook:
         return self._call_next(code, w_param, l_param)
 
     def _raise_callback_error(self) -> None:
-        if self._callback_error is None:
-            return
-        error, self._callback_error = self._callback_error, None
+        with self._error_lock:
+            if self._callback_error is None:
+                return
+            error, self._callback_error = self._callback_error, None
         raise RuntimeError("low-level keyboard hook callback failed") from error
 
     def run_message_loop(self) -> None:
+        if (
+            self._hook_handle is not None
+            and self._install_thread_id != get_native_id()
+        ):
+            raise RuntimeError(
+                "installed hook message loop must run on the installing thread"
+            )
         message = wintypes.MSG()
         while True:
             ctypes.set_last_error(0)

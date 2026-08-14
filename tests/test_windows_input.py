@@ -1,4 +1,5 @@
 import ctypes
+from threading import Event, Thread, get_native_id
 
 import pytest
 
@@ -24,6 +25,19 @@ def test_unicode_events_encode_non_bmp_characters_as_surrogate_pairs():
     events = build_unicode_events("😀")
 
     assert [event.scan for event in events[::2]] == [0xD83D, 0xDE00]
+
+
+def test_ctypes_input_structures_match_windows_pointer_width():
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert ctypes.sizeof(windows_input._KEYBDINPUT) == 24
+        assert ctypes.sizeof(windows_input._INPUT) == 40
+        assert ctypes.sizeof(windows_input._KBDLLHOOKSTRUCT) == 24
+        assert windows_input._KBDLLHOOKSTRUCT.dwExtraInfo.offset == 16
+    else:
+        assert ctypes.sizeof(windows_input._KEYBDINPUT) == 16
+        assert ctypes.sizeof(windows_input._INPUT) == 28
+        assert ctypes.sizeof(windows_input._KBDLLHOOKSTRUCT) == 20
+        assert windows_input._KBDLLHOOKSTRUCT.dwExtraInfo.offset == 16
 
 
 def test_hold_gate_fires_only_once_while_key_remains_down():
@@ -75,6 +89,71 @@ def test_hold_gate_ignores_a_cancelled_timer_after_a_new_press(monkeypatch):
     assert callbacks == ["hold"]
 
 
+def test_key_up_waits_for_an_in_flight_hold_callback():
+    callback_started = Event()
+    release_callback = Event()
+    key_up_finished = Event()
+
+    def on_hold():
+        callback_started.set()
+        assert release_callback.wait(timeout=1)
+
+    gate = HoldGate(10_000, on_hold)
+    gate.key_down()
+    hold_thread = Thread(target=gate.fire_for_test)
+    hold_thread.start()
+    assert callback_started.wait(timeout=1)
+
+    def release_key():
+        gate.key_up()
+        key_up_finished.set()
+
+    key_up_thread = Thread(target=release_key)
+    key_up_thread.start()
+    try:
+        assert not key_up_finished.wait(timeout=0.05)
+    finally:
+        release_callback.set()
+        hold_thread.join(timeout=1)
+        key_up_thread.join(timeout=1)
+    assert not hold_thread.is_alive()
+    assert not key_up_thread.is_alive()
+
+
+def test_uninstall_waits_for_in_flight_hold_before_removing_hook():
+    hold_started = Event()
+    release_hold = Event()
+
+    class BlockingHoldController(Controller):
+        def hold_elapsed(self):
+            hold_started.set()
+            assert release_hold.wait(timeout=1)
+
+    user32 = FakeUser32()
+    hook = WindowsKeyboardHook(
+        BlockingHoldController(), hold_ms=10_000, user32=user32
+    )
+    hook.install()
+    callback = user32.SetWindowsHookExW.calls[0][1]
+    assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 1
+
+    hold_thread = Thread(target=hook.hold_gate.fire_for_test)
+    hold_thread.start()
+    assert hold_started.wait(timeout=1)
+    uninstall_thread = Thread(target=hook.uninstall)
+    uninstall_thread.start()
+    try:
+        assert not user32.UnhookWindowsHookEx.calls
+    finally:
+        release_hold.set()
+        hold_thread.join(timeout=1)
+        uninstall_thread.join(timeout=1)
+
+    assert not hold_thread.is_alive()
+    assert not uninstall_thread.is_alive()
+    assert len(user32.UnhookWindowsHookEx.calls) == 1
+
+
 class FakeFunction:
     def __init__(self, implementation=None):
         self.implementation = implementation
@@ -94,6 +173,8 @@ class FakeUser32:
         self.CallNextHookEx = FakeFunction(lambda *_args: 77)
         self.UnhookWindowsHookEx = FakeFunction(lambda _hook: 1)
         self.GetMessageW = FakeFunction(lambda *_args: 0)
+        self.PeekMessageW = FakeFunction(lambda *_args: 0)
+        self.PostThreadMessageW = FakeFunction(lambda *_args: 1)
         self.TranslateMessage = FakeFunction()
         self.DispatchMessageW = FakeFunction()
 
@@ -164,20 +245,56 @@ def test_text_injector_raises_when_send_input_inserts_only_part_of_batch():
     assert caught.value.errno == 5
 
 
-def test_hook_swallows_only_physical_space_and_ignores_repeat_down():
+@pytest.mark.parametrize(
+    "down_message,up_message", [(0x0100, 0x0101), (0x0104, 0x0105)]
+)
+def test_hook_swallows_only_physical_space_and_ignores_repeat_down(
+    down_message, up_message
+):
     user32 = FakeUser32()
     controller = Controller()
     hook = WindowsKeyboardHook(controller, hold_ms=10_000, user32=user32)
     hook.install()
     callback = user32.SetWindowsHookExW.calls[0][1]
 
-    assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 1
-    assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 1
+    assert call_hook(callback, down_message, keyboard_event(0x20)) == 1
+    assert call_hook(callback, down_message, keyboard_event(0x20)) == 1
     hook.hold_gate.fire_for_test()
-    assert call_hook(callback, 0x0101, keyboard_event(0x20)) == 1
+    assert call_hook(callback, up_message, keyboard_event(0x20)) == 1
 
     assert controller.calls == ["down", "hold", "up"]
     assert user32.CallNextHookEx.calls == []
+    hook.uninstall()
+
+
+def test_hook_passes_an_unmatched_physical_space_up():
+    user32 = FakeUser32()
+    controller = Controller()
+    hook = WindowsKeyboardHook(controller, hold_ms=300, user32=user32)
+    hook.install()
+    callback = user32.SetWindowsHookExW.calls[0][1]
+
+    assert call_hook(callback, 0x0101, keyboard_event(0x20)) == 77
+    assert controller.calls == []
+    assert len(user32.CallNextHookEx.calls) == 1
+    hook.uninstall()
+
+
+def test_hook_passes_key_up_after_down_handler_fails():
+    class FailingDownController(Controller):
+        def space_down(self):
+            self.calls.append("down")
+            raise RuntimeError("down failed")
+
+    user32 = FakeUser32()
+    controller = FailingDownController()
+    hook = WindowsKeyboardHook(controller, hold_ms=300, user32=user32)
+    hook.install()
+    callback = user32.SetWindowsHookExW.calls[0][1]
+
+    assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 77
+    assert call_hook(callback, 0x0101, keyboard_event(0x20)) == 77
+    assert controller.calls == ["down"]
     hook.uninstall()
 
 
@@ -186,7 +303,9 @@ def test_hook_swallows_only_physical_space_and_ignores_repeat_down():
     [
         (0x0100, keyboard_event(0x41)),
         (0x0100, keyboard_event(0x20, extra_info=INJECTED_MARKER)),
+        (0x0101, keyboard_event(0x20, extra_info=INJECTED_MARKER)),
         (0x0100, keyboard_event(0x20, flags=0x10)),
+        (0x0101, keyboard_event(0x20, flags=0x10)),
         (0x0102, keyboard_event(0x20)),
     ],
 )
@@ -233,6 +352,7 @@ def test_install_keeps_callback_alive_and_uninstall_is_idempotent():
 
     hook.install()
     installed_callback = user32.SetWindowsHookExW.calls[0][1]
+    assert len(user32.PeekMessageW.calls) == 1
     assert user32.SetWindowsHookExW.calls[0][2:] == (0x5678, 0)
     hook.install()
     assert hook.callback is installed_callback
@@ -246,19 +366,29 @@ def test_install_keeps_callback_alive_and_uninstall_is_idempotent():
 
 def test_install_and_uninstall_failures_are_visible():
     user32 = FakeUser32()
-    user32.SetWindowsHookExW.implementation = lambda *_args: 0
-    ctypes.set_last_error(1428)
+
+    def fail_install(*_args):
+        ctypes.set_last_error(1428)
+        return 0
+
+    user32.SetWindowsHookExW.implementation = fail_install
     hook = WindowsKeyboardHook(Controller(), hold_ms=300, user32=user32)
 
-    with pytest.raises(OSError, match="SetWindowsHookExW"):
+    with pytest.raises(OSError, match="SetWindowsHookExW") as install_error:
         hook.install()
+    assert install_error.value.errno == 1428
 
     user32.SetWindowsHookExW.implementation = lambda *_args: 0x1234
-    user32.UnhookWindowsHookEx.implementation = lambda _hook: 0
+
+    def fail_uninstall(_hook):
+        ctypes.set_last_error(5)
+        return 0
+
+    user32.UnhookWindowsHookEx.implementation = fail_uninstall
     hook.install()
-    ctypes.set_last_error(5)
-    with pytest.raises(OSError, match="UnhookWindowsHookEx"):
+    with pytest.raises(OSError, match="UnhookWindowsHookEx") as uninstall_error:
         hook.uninstall()
+    assert uninstall_error.value.errno == 5
     assert hook.callback is not None
 
 
@@ -293,6 +423,30 @@ def test_message_loop_raises_on_get_message_error():
     assert user32.DispatchMessageW.calls == []
 
 
+def test_installed_hook_message_loop_must_run_on_installing_thread():
+    user32 = FakeUser32()
+    hook = WindowsKeyboardHook(Controller(), hold_ms=300, user32=user32)
+    hook.install()
+    errors = []
+
+    def run_on_another_thread():
+        try:
+            hook.run_message_loop()
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = Thread(target=run_on_another_thread)
+    thread.start()
+    thread.join(timeout=1)
+
+    assert not thread.is_alive()
+    assert len(errors) == 1
+    assert isinstance(errors[0], RuntimeError)
+    assert "installing thread" in str(errors[0])
+    assert user32.GetMessageW.calls == []
+    hook.uninstall()
+
+
 def test_callback_exception_is_reported_by_message_loop():
     class FailingController(Controller):
         def space_down(self):
@@ -304,8 +458,33 @@ def test_callback_exception_is_reported_by_message_loop():
 
     callback = user32.SetWindowsHookExW.calls[0][1]
     assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 77
+    assert user32.PostThreadMessageW.calls == [
+        (get_native_id(), windows_input._WM_HOOK_ERROR, 0, 0)
+    ]
     with pytest.raises(RuntimeError, match="hook callback failed") as caught:
         hook.run_message_loop()
 
     assert isinstance(caught.value.__cause__, RuntimeError)
+    hook.uninstall()
+
+
+def test_hold_exception_uses_the_same_visible_error_channel():
+    class FailingHoldController(Controller):
+        def hold_elapsed(self):
+            raise RuntimeError("hold failed")
+
+    user32 = FakeUser32()
+    hook = WindowsKeyboardHook(
+        FailingHoldController(), hold_ms=10_000, user32=user32
+    )
+    hook.install()
+    callback = user32.SetWindowsHookExW.calls[0][1]
+    assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 1
+
+    hook.hold_gate.fire_for_test()
+    assert len(user32.PostThreadMessageW.calls) == 1
+    with pytest.raises(RuntimeError, match="hook callback failed") as caught:
+        hook.run_message_loop()
+
+    assert str(caught.value.__cause__) == "hold failed"
     hook.uninstall()
