@@ -1,2 +1,8 @@
-.worktrees/
-.superpowers/
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.wav
+build/
+dist/
+*.egg-info/
