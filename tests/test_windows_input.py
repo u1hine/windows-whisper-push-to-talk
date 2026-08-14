@@ -1,5 +1,5 @@
 import ctypes
-from threading import Event, Thread, get_native_id
+from threading import Event, Lock, Thread, get_native_id
 
 import pytest
 
@@ -327,6 +327,59 @@ def test_hook_passes_key_up_after_down_handler_fails():
     assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 77
     assert call_hook(callback, 0x0101, keyboard_event(0x20)) == 77
     assert controller.calls == ["down"]
+    hook.uninstall()
+
+
+def test_hook_key_up_does_not_wait_for_in_flight_controller_hold_work():
+    class BlockingController(Controller):
+        def __init__(self):
+            super().__init__()
+            self.lock = Lock()
+            self.hold_started = Event()
+            self.release_hold = Event()
+            self.up_finished = Event()
+
+        def hold_elapsed(self):
+            with self.lock:
+                self.calls.append("hold")
+                self.hold_started.set()
+                assert self.release_hold.wait(timeout=1)
+
+        def space_up(self):
+            with self.lock:
+                self.calls.append("up")
+                self.up_finished.set()
+                return True
+
+    user32 = FakeUser32()
+    controller = BlockingController()
+    hook = WindowsKeyboardHook(controller, hold_ms=10_000, user32=user32)
+    hook.install()
+    callback = user32.SetWindowsHookExW.calls[0][1]
+    assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 1
+    hold_thread = Thread(target=hook.hold_gate.fire_for_test)
+    hold_thread.start()
+    assert controller.hold_started.wait(timeout=1)
+
+    hook_result = []
+    up_thread = Thread(
+        target=lambda: hook_result.append(
+            call_hook(callback, 0x0101, keyboard_event(0x20))
+        )
+    )
+    up_thread.start()
+    try:
+        up_thread.join(timeout=0.05)
+        assert not up_thread.is_alive()
+        assert hook_result == [1]
+        assert not controller.up_finished.is_set()
+    finally:
+        controller.release_hold.set()
+        hold_thread.join(timeout=1)
+        up_thread.join(timeout=1)
+
+    assert controller.up_finished.wait(timeout=1)
+    assert controller.calls == ["down", "hold", "up"]
     hook.uninstall()
 
 

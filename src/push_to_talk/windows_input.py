@@ -185,6 +185,7 @@ class HoldGate:
         self._generation = 0
         self._timer: Timer | None = None
         self._in_flight = 0
+        self._after_idle: list[Callable[[], None]] = []
         self._condition = Condition()
 
     def key_down(self) -> None:
@@ -208,9 +209,28 @@ class HoldGate:
         try:
             self.on_hold()
         finally:
+            self._finish_in_flight()
+
+    def _finish_in_flight(self) -> None:
+        callback_error: BaseException | None = None
+        try:
+            while True:
+                with self._condition:
+                    callbacks, self._after_idle = self._after_idle, []
+                    if not callbacks:
+                        break
+                for callback in callbacks:
+                    try:
+                        callback()
+                    except BaseException as exc:
+                        if callback_error is None:
+                            callback_error = exc
+        finally:
             with self._condition:
                 self._in_flight -= 1
                 self._condition.notify_all()
+        if callback_error is not None:
+            raise callback_error
 
     def fire_for_test(self) -> None:
         with self._condition:
@@ -229,6 +249,13 @@ class HoldGate:
         with self._condition:
             while self._in_flight:
                 self._condition.wait()
+
+    def defer_until_idle(self, callback: Callable[[], None]) -> bool:
+        with self._condition:
+            if not self._in_flight:
+                return False
+            self._after_idle.append(callback)
+            return True
 
 
 class WindowsTextInjector:
@@ -342,6 +369,12 @@ class WindowsKeyboardHook:
         except BaseException as exc:
             self._report_callback_error(exc)
 
+    def _guarded_space_up(self) -> None:
+        try:
+            self._controller.space_up()
+        except BaseException as exc:
+            self._report_callback_error(exc)
+
     def _report_callback_error(self, error: BaseException) -> None:
         with self._error_lock:
             if self._callback_error is not None:
@@ -383,7 +416,8 @@ class WindowsKeyboardHook:
                 return self._call_next(code, w_param, l_param)
             self.hold_gate.key_up()
             self._space_is_down = False
-            self._controller.space_up()
+            if not self.hold_gate.defer_until_idle(self._guarded_space_up):
+                self._controller.space_up()
             return 1
 
         return self._call_next(code, w_param, l_param)
