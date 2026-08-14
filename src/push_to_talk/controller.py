@@ -157,9 +157,10 @@ class PushToTalkController:
         except Exception as exc:
             released, cleanup_errors = self._ensure_recorder_released()
             with self._lock:
-                self.state = (
-                    ControllerState.READY if released else ControllerState.STOPPING
-                )
+                if not released:
+                    self.state = ControllerState.STOPPING
+                elif self.state is ControllerState.TRANSCRIBING:
+                    self.state = ControllerState.READY
             self.view.show(
                 "错误",
                 self._cleanup_detail(format_error(exc), cleanup_errors, released),

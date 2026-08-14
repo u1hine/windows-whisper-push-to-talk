@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Event, Thread
 
 from push_to_talk.controller import ControllerState, PushToTalkController
 
@@ -392,6 +392,49 @@ def test_background_stop_error_with_unreleased_stream_keeps_controller_fail_clos
         "错误",
         "stop failed；致命清理错误：无法确认录音资源已释放（close failed）",
     )
+
+
+def test_concurrent_close_cannot_be_overwritten_by_released_stop_error():
+    """A late stop error must not reopen a controller that close made terminal."""
+
+    class RecorderWhoseStopFailsAfterClose(Recorder):
+        def __init__(self):
+            super().__init__()
+            self.stop_started = Event()
+            self.allow_stop_error = Event()
+
+        def stop(self):
+            self.calls.append("stop")
+            self.stop_started.set()
+            if not self.allow_stop_error.wait(timeout=2):
+                raise RuntimeError("test did not release stop")
+            raise RuntimeError("stop failed after concurrent close")
+
+    recorder = RecorderWhoseStopFailsAfterClose()
+    injector, view = Injector(), View()
+    executor = QueueExecutor()
+    controller = PushToTalkController(
+        recorder, Transcriber(), injector, view, executor.submit
+    )
+
+    controller.space_down()
+    controller.hold_elapsed()
+    controller.space_up()
+    worker = Thread(target=executor.run_next)
+    worker.start()
+    assert recorder.stop_started.wait(timeout=2)
+
+    controller.close()
+    recorder.allow_stop_error.set()
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+
+    accepted = controller.space_down()
+    controller.hold_elapsed()
+
+    assert controller.state is ControllerState.STOPPING
+    assert accepted is False
+    assert recorder.calls == ["start", "stop", "close"]
 
 
 @pytest.mark.parametrize("failure_point", ["start", "stop"])
