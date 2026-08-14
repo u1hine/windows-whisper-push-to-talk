@@ -77,3 +77,82 @@ def test_unloaded_nonempty_audio_explains_that_loading_is_required():
 
     with pytest.raises(RuntimeError, match="模型.*加载"):
         transcriber.transcribe(np.ones(800, np.float32))
+
+
+def test_audio_longer_than_thirty_seconds_is_rejected_before_inference():
+    """Fails if direct callers can still trigger Whisper's silent truncation."""
+    transcriber = WhisperTranscriber(
+        "model", "cpu", lambda *args, **kwargs: Processor(), lambda *args, **kwargs: Model()
+    )
+    transcriber.load()
+
+    with pytest.raises(ValueError, match="30 秒"):
+        transcriber.transcribe(np.ones(30 * 16_000 + 1, np.float32))
+
+
+def test_auto_reloads_fresh_model_on_cpu_after_cuda_migration_failure(monkeypatch):
+    """Fails if auto mode trusts CUDA availability without recovering load failures."""
+    processors = []
+    models = []
+    empty_cache_calls = []
+
+    class MigratingModel(Model):
+        def __init__(self, fail_device=None):
+            self.fail_device = fail_device
+
+        def to(self, device):
+            if device == self.fail_device:
+                raise RuntimeError("CUDA driver mismatch")
+            return super().to(device)
+
+    def processor_factory(_name, **_kwargs):
+        processor = Processor()
+        processors.append(processor)
+        return processor
+
+    def model_factory(_name, **kwargs):
+        model = MigratingModel("cuda" if kwargs["dtype"] is torch.float16 else None)
+        models.append((model, kwargs["dtype"]))
+        return model
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_cache_calls.append(True))
+    transcriber = WhisperTranscriber(
+        "openai/whisper-base", "auto", processor_factory, model_factory
+    )
+
+    transcriber.load()
+
+    assert len(processors) == 2
+    assert [dtype for _model, dtype in models] == [torch.float16, torch.float32]
+    assert transcriber.processor is processors[1]
+    assert transcriber.model is models[1][0]
+    assert transcriber.selected_device == "cpu"
+    assert "CUDA driver mismatch" in transcriber.fallback_reason
+    assert empty_cache_calls == [True]
+
+
+def test_explicit_cuda_load_failure_is_not_retried_on_cpu(monkeypatch):
+    """Fails if an explicit CUDA request silently changes the requested device."""
+    model_dtypes = []
+
+    class FailingModel(Model):
+        def to(self, _device):
+            raise RuntimeError("CUDA allocation failed")
+
+    def model_factory(_name, **kwargs):
+        model_dtypes.append(kwargs["dtype"])
+        return FailingModel()
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    transcriber = WhisperTranscriber(
+        "openai/whisper-base", "cuda", lambda *_args, **_kwargs: Processor(), model_factory
+    )
+
+    with pytest.raises(RuntimeError, match="CUDA allocation failed"):
+        transcriber.load()
+
+    assert model_dtypes == [torch.float16]
+    assert transcriber.processor is None
+    assert transcriber.model is None
+

@@ -1,7 +1,11 @@
 import numpy as np
+import pytest
 from threading import Thread
 
 from push_to_talk.audio import AudioRecorder
+
+
+MAX_RECORDING_SAMPLES = 30 * 16_000
 
 
 class Stream:
@@ -107,3 +111,121 @@ def test_stop_includes_callback_block_completed_concurrently():
     recorder = AudioRecorder(stream_factory=lambda **kwargs: CallbackDuringStopStream(**kwargs))
     recorder.start()
     np.testing.assert_allclose(recorder.stop(), [0.4])
+
+
+def test_start_failure_retains_stream_until_a_later_close_succeeds():
+    """Fails if a failed cleanup loses the only handle that can release the device."""
+    class StartAndCloseFailingStream(Stream):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.close_attempts = 0
+
+        def start(self):
+            self.calls.append("start")
+            raise RuntimeError("start failed")
+
+        def close(self):
+            self.calls.append("close")
+            self.close_attempts += 1
+            if self.close_attempts < 3:
+                raise RuntimeError(f"close failed {self.close_attempts}")
+
+    stream_holder = {}
+
+    def factory(**kwargs):
+        stream_holder["stream"] = StartAndCloseFailingStream(**kwargs)
+        return stream_holder["stream"]
+
+    recorder = AudioRecorder(stream_factory=factory)
+
+    with pytest.raises(ExceptionGroup) as start_error:
+        recorder.start()
+    assert [str(error) for error in start_error.value.exceptions] == [
+        "start failed",
+        "close failed 1",
+    ]
+    assert not recorder.is_released
+
+    with pytest.raises(RuntimeError, match="close failed 2"):
+        recorder.close()
+    assert not recorder.is_released
+
+    recorder.close()
+    assert recorder.is_released
+    assert stream_holder["stream"].calls == ["start", "close", "close", "close"]
+
+
+def test_stop_failure_retains_stream_until_a_later_close_succeeds():
+    """Fails if stop clears ownership before close has confirmed release."""
+    class StopAndCloseFailingStream(Stream):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.close_attempts = 0
+
+        def stop(self):
+            self.calls.append("stop")
+            raise RuntimeError("stop failed")
+
+        def close(self):
+            self.calls.append("close")
+            self.close_attempts += 1
+            if self.close_attempts < 3:
+                raise RuntimeError(f"close failed {self.close_attempts}")
+
+    stream_holder = {}
+
+    def factory(**kwargs):
+        stream_holder["stream"] = StopAndCloseFailingStream(**kwargs)
+        return stream_holder["stream"]
+
+    recorder = AudioRecorder(stream_factory=factory)
+    recorder.start()
+
+    with pytest.raises(ExceptionGroup) as stop_error:
+        recorder.stop()
+    assert [str(error) for error in stop_error.value.exceptions] == [
+        "stop failed",
+        "close failed 1",
+    ]
+    assert not recorder.is_released
+
+    with pytest.raises(RuntimeError, match="close failed 2"):
+        recorder.close()
+    assert not recorder.is_released
+
+    recorder.close()
+    assert recorder.is_released
+    assert stream_holder["stream"].calls == [
+        "start",
+        "stop",
+        "close",
+        "close",
+        "close",
+    ]
+
+
+def test_recording_over_thirty_seconds_is_bounded_and_reported():
+    """Fails if Whisper would silently truncate while recorder memory keeps growing."""
+    holder = {}
+
+    def factory(**kwargs):
+        holder["stream"] = Stream(**kwargs)
+        return holder["stream"]
+
+    recorder = AudioRecorder(stream_factory=factory)
+    recorder.start()
+    holder["stream"].callback(
+        np.ones((MAX_RECORDING_SAMPLES, 1), dtype=np.float32),
+        MAX_RECORDING_SAMPLES,
+        None,
+        None,
+    )
+    holder["stream"].callback(
+        np.ones((1, 1), dtype=np.float32), 1, None, None
+    )
+
+    with pytest.raises(RuntimeError, match="30 秒"):
+        recorder.stop()
+
+    assert sum(block.size for block in recorder._blocks) == MAX_RECORDING_SAMPLES
+    assert recorder.is_released

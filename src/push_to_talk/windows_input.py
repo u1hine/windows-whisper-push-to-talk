@@ -95,7 +95,9 @@ class _Controller(Protocol):
 
     def hold_elapsed(self) -> None: ...
 
-    def space_up(self) -> bool: ...
+    def capture_target(self) -> object | None: ...
+
+    def space_up(self, release_target: object | None) -> bool: ...
 
 
 def _load_user32():
@@ -116,6 +118,8 @@ def _current_module_handle():
 def _configure_user32(user32) -> None:
     user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int)
     user32.SendInput.restype = wintypes.UINT
+    user32.GetForegroundWindow.argtypes = ()
+    user32.GetForegroundWindow.restype = wintypes.HWND
     user32.SetWindowsHookExW.argtypes = (
         ctypes.c_int,
         _LOW_LEVEL_KEYBOARD_PROC,
@@ -435,6 +439,18 @@ class WindowsTextInjector:
             raise _last_error("SendInput")
 
 
+class WindowsForegroundWindow:
+    """Expose the current foreground HWND as an opaque, comparable token."""
+
+    def __init__(self, *, user32=None):
+        self._user32 = user32 if user32 is not None else _load_user32()
+        _configure_user32(self._user32)
+
+    def current_token(self) -> int | None:
+        handle = self._user32.GetForegroundWindow()
+        return int(handle) if handle else None
+
+
 class WindowsKeyboardHook:
     def __init__(
         self,
@@ -459,6 +475,7 @@ class WindowsKeyboardHook:
         self._hook_handle = None
         self.callback = None
         self._space_is_down = False
+        self._press_accepted = False
         self._install_thread_id: int | None = None
         self._callback_error: BaseException | None = None
         self._error_lock = Lock()
@@ -500,7 +517,7 @@ class WindowsKeyboardHook:
         if self._install_thread_id != get_native_id():
             raise RuntimeError("hook must be uninstalled on the installing thread")
 
-        space_was_down = self._space_is_down
+        finish_accepted_press = self._space_is_down and self._press_accepted
         dispatcher = self._dispatcher
         if self.hold_gate is None or dispatcher is None:
             raise RuntimeError("installed hook dispatcher is unavailable")
@@ -509,8 +526,13 @@ class WindowsKeyboardHook:
             raise _last_error("UnhookWindowsHookEx")
 
         self._space_is_down = False
-        if space_was_down:
-            dispatcher.enqueue(time.monotonic(), self._finish_press)
+        self._press_accepted = False
+        if finish_accepted_press:
+            release_target = self._controller.capture_target()
+            dispatcher.enqueue(
+                time.monotonic(),
+                lambda: self._finish_press(release_target),
+            )
         dispatcher.close()
         self._hook_handle = None
         self.callback = None
@@ -552,33 +574,25 @@ class WindowsKeyboardHook:
         except BaseException as exc:
             self._report_callback_error(exc)
 
-    def _guarded_space_down(self) -> None:
+    def _guarded_space_up(self, release_target: object | None) -> None:
         try:
-            self._controller.space_down()
-        except BaseException as exc:
-            self._report_callback_error(exc)
-
-    def _guarded_space_up(self) -> None:
-        try:
-            self._controller.space_up()
+            self._controller.space_up(release_target)
         except BaseException as exc:
             self._report_callback_error(exc)
 
     def _begin_press(self, occurred_at: float) -> None:
-        dispatcher = self._dispatcher
         hold_gate = self.hold_gate
-        if dispatcher is None or hold_gate is None:
+        if hold_gate is None:
             raise RuntimeError("keyboard hook dispatcher is unavailable")
-        dispatcher.submit(self._guarded_space_down)
         hold_gate.key_down(occurred_at)
 
-    def _finish_press(self) -> None:
+    def _finish_press(self, release_target: object | None) -> None:
         dispatcher = self._dispatcher
         hold_gate = self.hold_gate
         if dispatcher is None or hold_gate is None:
             raise RuntimeError("keyboard hook dispatcher is unavailable")
         hold_gate.key_up()
-        dispatcher.submit(self._guarded_space_up)
+        dispatcher.submit(lambda: self._guarded_space_up(release_target))
 
     def _report_callback_error(self, error: BaseException) -> None:
         with self._error_lock:
@@ -611,15 +625,18 @@ class WindowsKeyboardHook:
 
         if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
             if not self._space_is_down:
-                self._space_is_down = True
                 dispatcher = self._dispatcher
                 if dispatcher is None:
                     raise RuntimeError("keyboard hook dispatcher is unavailable")
                 occurred_at = time.monotonic()
-                dispatcher.enqueue(
-                    occurred_at,
-                    lambda: self._begin_press(occurred_at),
-                )
+                accepted = self._controller.space_down()
+                self._space_is_down = True
+                self._press_accepted = accepted
+                if accepted:
+                    dispatcher.enqueue(
+                        occurred_at,
+                        lambda: self._begin_press(occurred_at),
+                    )
             return 1
 
         if w_param in (WM_KEYUP, WM_SYSKEYUP):
@@ -628,8 +645,15 @@ class WindowsKeyboardHook:
             dispatcher = self._dispatcher
             if dispatcher is None:
                 raise RuntimeError("keyboard hook dispatcher is unavailable")
+            press_accepted = self._press_accepted
             self._space_is_down = False
-            dispatcher.enqueue(time.monotonic(), self._finish_press)
+            self._press_accepted = False
+            if press_accepted:
+                release_target = self._controller.capture_target()
+                dispatcher.enqueue(
+                    time.monotonic(),
+                    lambda: self._finish_press(release_target),
+                )
             return 1
 
         return self._call_next(code, w_param, l_param)

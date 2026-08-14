@@ -15,7 +15,11 @@ from push_to_talk.config import AppConfig, parse_args
 from push_to_talk.controller import PushToTalkController
 from push_to_talk.status import ConsoleStatusView
 from push_to_talk.transcriber import WhisperTranscriber
-from push_to_talk.windows_input import WindowsKeyboardHook, WindowsTextInjector
+from push_to_talk.windows_input import (
+    WindowsForegroundWindow,
+    WindowsKeyboardHook,
+    WindowsTextInjector,
+)
 
 
 _WM_QUIT = 0x0012
@@ -28,11 +32,27 @@ def _last_error(function: str) -> OSError:
     return OSError(ctypes.get_last_error(), f"{function} failed")
 
 
-def _format_error(error: BaseException) -> str:
+def _format_error(
+    error: BaseException, seen: set[int] | None = None
+) -> str:
+    seen = set() if seen is None else seen
+    identity = id(error)
+    if identity in seen:
+        return "（异常链循环）"
+    seen.add(identity)
+
     if isinstance(error, BaseExceptionGroup):
-        details = "; ".join(_format_error(item) for item in error.exceptions)
-        return f"{error.message}：{details}"
-    return str(error)
+        details = "; ".join(_format_error(item, seen) for item in error.exceptions)
+        message = f"{error.message}：{details}"
+    else:
+        message = str(error)
+
+    cause = error.__cause__
+    if cause is None and not error.__suppress_context__:
+        cause = error.__context__
+    if cause is not None and id(cause) not in seen:
+        message = f"{message}；原因：{_format_error(cause, seen)}"
+    return message
 
 
 class WindowsConsoleQuitHandler:
@@ -174,19 +194,25 @@ def build_app(config: AppConfig) -> RunningApp:
         transcriber = WhisperTranscriber(config.model, config.device)
         transcriber.load()
         if config.device == "auto" and transcriber.selected_device == "cpu":
-            view.show("CPU 模式可能较慢")
+            fallback_reason = transcriber.fallback_reason
+            if fallback_reason:
+                view.show("CUDA 加载失败，已回退 CPU", fallback_reason)
+            else:
+                view.show("CPU 模式可能较慢")
 
         executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="transcriber",
         )
         injector = WindowsTextInjector()
+        foreground = WindowsForegroundWindow()
         controller = PushToTalkController(
             recorder,
             transcriber,
             injector,
             view,
             executor.submit,
+            foreground=foreground,
         )
         hook = WindowsKeyboardHook(controller, config.hold_ms)
         console_handler = WindowsConsoleQuitHandler()
@@ -223,13 +249,15 @@ def main(
 ) -> int:
     app = None
     exit_code = 0
+    failure_stage = "启动"
     try:
         app = app_factory(parse_args(None if argv is None else list(argv)))
+        failure_stage = "运行"
         app.run()
     except KeyboardInterrupt:
         exit_code = 0
     except Exception as exc:
-        print(f"启动失败：{exc}", file=sys.stderr)
+        print(f"{failure_stage}失败：{_format_error(exc)}", file=sys.stderr)
         exit_code = 1
     finally:
         if app is not None:

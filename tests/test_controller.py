@@ -8,13 +8,20 @@ from push_to_talk.controller import ControllerState, PushToTalkController
 class Recorder:
     def __init__(self):
         self.calls = []
+        self.is_released = True
 
     def start(self):
         self.calls.append("start")
+        self.is_released = False
 
     def stop(self):
         self.calls.append("stop")
+        self.is_released = True
         return np.ones(1600, dtype=np.float32)
+
+    def close(self):
+        self.calls.append("close")
+        self.is_released = True
 
 
 class Transcriber:
@@ -60,6 +67,14 @@ class QueueExecutor:
         self.jobs.pop(0)()
 
 
+class Foreground:
+    def __init__(self, token="editor"):
+        self.token = token
+
+    def current_token(self):
+        return self.token
+
+
 def build():
     recorder, injector, view = Recorder(), Injector(), View()
     controller = PushToTalkController(recorder, Transcriber(), injector, view, lambda fn: fn())
@@ -85,12 +100,12 @@ def test_hold_records_transcribes_and_injects_result():
     assert controller.state is ControllerState.READY
 
 
-def test_repeated_down_and_busy_input_are_consumed_without_overlap():
+def test_repeated_down_and_busy_input_are_ineligible_without_overlap():
     controller, recorder, injector = build()
     assert controller.space_down()
-    assert controller.space_down()
+    assert not controller.space_down()
     controller.hold_elapsed()
-    assert controller.space_down()
+    assert not controller.space_down()
     assert recorder.calls == ["start"]
 
 
@@ -167,6 +182,7 @@ def test_submit_failure_falls_back_to_close_when_stop_cleanup_fails():
 
     def close():
         recorder.calls.append("close")
+        recorder.is_released = True
 
     recorder.stop = fail_stop
     recorder.close = close
@@ -235,6 +251,7 @@ def test_submit_failure_stops_controller_when_stop_fails_without_close():
         raise RuntimeError("stop failed")
 
     recorder.stop = fail_stop
+    recorder.close = None
 
     def reject(_fn):
         raise RuntimeError("executor closed")
@@ -332,4 +349,119 @@ def test_injection_error_reports_the_recognized_text_for_manual_recovery():
     assert view.states[-1] == (
         "错误",
         "SendInput failed；识别结果：测试文本",
+    )
+
+
+def test_start_error_with_unreleased_stream_keeps_controller_fail_closed():
+    """Fails if a start/close failure permits another recording over a leaked stream."""
+    recorder, injector, view = Recorder(), Injector(), View()
+    recorder.is_released = False
+    recorder.start = lambda: (_ for _ in ()).throw(RuntimeError("start failed"))
+    recorder.close = lambda: (_ for _ in ()).throw(RuntimeError("close failed"))
+    controller = PushToTalkController(
+        recorder, Transcriber(), injector, view, lambda function: function()
+    )
+
+    controller.space_down()
+    controller.hold_elapsed()
+
+    assert controller.state is ControllerState.STOPPING
+    assert view.states[-1] == (
+        "错误",
+        "start failed；致命清理错误：无法确认录音资源已释放（close failed）",
+    )
+
+
+def test_background_stop_error_with_unreleased_stream_keeps_controller_fail_closed():
+    """Fails if the normal worker path returns READY after stop and close both fail."""
+    recorder, injector, view = Recorder(), Injector(), View()
+    recorder.is_released = False
+    recorder.stop = lambda: (_ for _ in ()).throw(RuntimeError("stop failed"))
+    recorder.close = lambda: (_ for _ in ()).throw(RuntimeError("close failed"))
+    controller = PushToTalkController(
+        recorder, Transcriber(), injector, view, lambda function: function()
+    )
+
+    controller.space_down()
+    controller.hold_elapsed()
+    controller.space_up()
+
+    assert controller.state is ControllerState.STOPPING
+    assert view.states[-1] == (
+        "错误",
+        "stop failed；致命清理错误：无法确认录音资源已释放（close failed）",
+    )
+
+
+def test_transcription_injects_when_release_window_is_still_foreground():
+    """Fails if the release target is not consulted before successful injection."""
+    recorder, injector, view = Recorder(), Injector(), View()
+    foreground = Foreground("editor")
+    executor = QueueExecutor()
+    controller = PushToTalkController(
+        recorder,
+        Transcriber(),
+        injector,
+        view,
+        executor.submit,
+        foreground=foreground,
+    )
+
+    controller.space_down()
+    controller.hold_elapsed()
+    controller.space_up()
+    executor.run_next()
+
+    assert injector.text == ["浣犲ソ"]
+    assert view.states[-1] == ("准备就绪", "浣犲ソ")
+
+
+def test_transcription_does_not_inject_after_focus_changes_from_release_window():
+    """Fails if recognized speech can be typed into a window focused during inference."""
+    recorder, injector, view = Recorder(), Injector(), View()
+    foreground = Foreground("editor")
+    executor = QueueExecutor()
+    controller = PushToTalkController(
+        recorder,
+        Transcriber(),
+        injector,
+        view,
+        executor.submit,
+        foreground=foreground,
+    )
+
+    controller.space_down()
+    controller.hold_elapsed()
+    controller.space_up()
+    foreground.token = "chat"
+    executor.run_next()
+
+    assert injector.text == []
+    assert view.states[-1] == (
+        "准备就绪",
+        "焦点已变化，未自动输入；识别结果：浣犲ソ",
+    )
+
+
+def test_transcription_does_not_inject_without_a_release_window_token():
+    """Fails if two missing HWND values are treated as a verified target match."""
+    recorder, injector, view = Recorder(), Injector(), View()
+    foreground = Foreground(None)
+    controller = PushToTalkController(
+        recorder,
+        Transcriber(),
+        injector,
+        view,
+        lambda function: function(),
+        foreground=foreground,
+    )
+
+    controller.space_down()
+    controller.hold_elapsed()
+    controller.space_up()
+
+    assert injector.text == []
+    assert view.states[-1] == (
+        "准备就绪",
+        "焦点已变化，未自动输入；识别结果：浣犲ソ",
     )

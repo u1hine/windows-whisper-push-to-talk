@@ -33,6 +33,21 @@ class StatusView(Protocol):
     def show(self, state: str, detail: str | None = None) -> None: ...
 
 
+class ForegroundWindow(Protocol):
+    def current_token(self) -> object | None: ...
+
+
+class _StableForegroundWindow:
+    def __init__(self) -> None:
+        self._token = object()
+
+    def current_token(self) -> object:
+        return self._token
+
+
+_CAPTURE_ON_RELEASE = object()
+
+
 class PushToTalkController:
     def __init__(
         self,
@@ -41,20 +56,28 @@ class PushToTalkController:
         injector: Injector,
         view: StatusView,
         submit: Callable[[Callable[[], None]], object],
+        *,
+        foreground: ForegroundWindow | None = None,
     ):
         self.recorder = recorder
         self.transcriber = transcriber
         self.injector = injector
         self.view = view
         self.submit = submit
+        self.foreground = foreground or _StableForegroundWindow()
         self.state = ControllerState.READY
         self._lock = RLock()
 
     def space_down(self) -> bool:
-        with self._lock:
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
             if self.state is ControllerState.READY:
                 self.state = ControllerState.PENDING
-            return True
+                return True
+            return False
+        finally:
+            self._lock.release()
 
     def hold_elapsed(self) -> None:
         with self._lock:
@@ -63,13 +86,22 @@ class PushToTalkController:
             try:
                 self.recorder.start()
             except Exception as exc:
-                self.state = ControllerState.READY
-                self.view.show("错误", str(exc))
+                released, cleanup_errors = self._ensure_recorder_released()
+                self.state = (
+                    ControllerState.READY if released else ControllerState.STOPPING
+                )
+                self.view.show(
+                    "错误", self._cleanup_detail(str(exc), cleanup_errors, released)
+                )
                 return
             self.state = ControllerState.RECORDING
             self.view.show("录音中")
 
-    def space_up(self) -> bool:
+    def capture_target(self) -> object | None:
+        """Capture the foreground identity at the physical release boundary."""
+        return self.foreground.current_token()
+
+    def space_up(self, release_target: object = _CAPTURE_ON_RELEASE) -> bool:
         with self._lock:
             if self.state is ControllerState.PENDING:
                 self.state = ControllerState.READY
@@ -77,26 +109,22 @@ class PushToTalkController:
                 return True
             if self.state is not ControllerState.RECORDING:
                 return True
+            if release_target is _CAPTURE_ON_RELEASE:
+                release_target = self.capture_target()
             self.state = ControllerState.TRANSCRIBING
         try:
-            self.submit(self._stop_and_transcribe)
+            self.submit(lambda: self._stop_and_transcribe(release_target))
         except Exception as exc:
             cleanup_errors: list[str] = []
             recorder_released = False
             try:
                 self.recorder.stop()
-                recorder_released = True
+                reported = self._reported_release_state()
+                recorder_released = True if reported is None else reported
             except Exception as stop_error:
                 cleanup_errors.append(str(stop_error))
-                close = getattr(self.recorder, "close", None)
-                if close is None:
-                    cleanup_errors.append("recorder 未提供 close()")
-                else:
-                    try:
-                        close()
-                        recorder_released = True
-                    except Exception as close_error:
-                        cleanup_errors.append(str(close_error))
+                recorder_released, close_errors = self._ensure_recorder_released()
+                cleanup_errors.extend(str(error) for error in close_errors)
             with self._lock:
                 if not recorder_released:
                     self.state = ControllerState.STOPPING
@@ -114,21 +142,34 @@ class PushToTalkController:
             self.view.show("错误", detail)
         return True
 
-    def _stop_and_transcribe(self) -> None:
+    def _stop_and_transcribe(self, release_target: object | None) -> None:
         try:
             audio = self.recorder.stop()
+            reported = self._reported_release_state()
+            if reported is False:
+                raise RuntimeError("录音流停止后仍未确认释放")
+        except Exception as exc:
+            released, cleanup_errors = self._ensure_recorder_released()
+            with self._lock:
+                self.state = (
+                    ControllerState.READY if released else ControllerState.STOPPING
+                )
+            self.view.show(
+                "错误", self._cleanup_detail(str(exc), cleanup_errors, released)
+            )
+            return
+
+        try:
             with self._lock:
                 if self.state is ControllerState.STOPPING:
                     return
-            self._transcribe(audio)
-        except Exception as exc:
-            self.view.show("错误", str(exc))
+            self._transcribe(audio, release_target)
         finally:
             with self._lock:
                 if self.state is ControllerState.TRANSCRIBING:
                     self.state = ControllerState.READY
 
-    def _transcribe(self, audio: np.ndarray) -> None:
+    def _transcribe(self, audio: np.ndarray, release_target: object | None) -> None:
         text = ""
         try:
             self.view.show("正在识别")
@@ -137,6 +178,15 @@ class PushToTalkController:
                 if self.state is ControllerState.STOPPING:
                     return
                 if text:
+                    if (
+                        release_target is None
+                        or self.foreground.current_token() != release_target
+                    ):
+                        self.view.show(
+                            "准备就绪",
+                            f"焦点已变化，未自动输入；识别结果：{text}",
+                        )
+                        return
                     self.injector.type_text(text)
                 self.view.show("准备就绪", text or "未识别到文字")
         except Exception as exc:
@@ -144,6 +194,38 @@ class PushToTalkController:
             if text:
                 detail = f"{detail}；识别结果：{text}"
             self.view.show("错误", detail)
+
+    def _reported_release_state(self) -> bool | None:
+        released = getattr(self.recorder, "is_released", None)
+        return released if isinstance(released, bool) else None
+
+    def _ensure_recorder_released(self) -> tuple[bool, list[BaseException]]:
+        reported = self._reported_release_state()
+        if reported is True:
+            return True, []
+
+        close = getattr(self.recorder, "close", None)
+        if close is None:
+            return False, [RuntimeError("recorder 未提供 close()")]
+        try:
+            close()
+        except BaseException as close_error:
+            return False, [close_error]
+
+        reported = self._reported_release_state()
+        return (True if reported is None else reported), []
+
+    @staticmethod
+    def _cleanup_detail(
+        primary: str, cleanup_errors: list[BaseException], released: bool
+    ) -> str:
+        failures = "; ".join(str(error) for error in cleanup_errors)
+        if not released:
+            reason = failures or "recorder 报告录音资源仍未释放"
+            return f"{primary}；致命清理错误：无法确认录音资源已释放（{reason}）"
+        if cleanup_errors:
+            return f"{primary}；录音清理失败：{failures}"
+        return primary
 
     def begin_stopping(self) -> None:
         """Prevent new work and suppress results during application shutdown."""

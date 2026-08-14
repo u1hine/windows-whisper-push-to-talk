@@ -385,6 +385,7 @@ class FakeUser32:
         self.GetMessageW = FakeFunction(lambda *_args: 0)
         self.PeekMessageW = FakeFunction(lambda *_args: 0)
         self.PostThreadMessageW = FakeFunction(lambda *_args: 1)
+        self.GetForegroundWindow = FakeFunction(lambda: 0x1234)
         self.TranslateMessage = FakeFunction()
         self.DispatchMessageW = FakeFunction()
 
@@ -400,7 +401,10 @@ class Controller:
     def hold_elapsed(self):
         self.calls.append("hold")
 
-    def space_up(self):
+    def capture_target(self):
+        return "editor"
+
+    def space_up(self, _release_target=None):
         self.calls.append("up")
         return True
 
@@ -419,7 +423,7 @@ def call_hook(callback, message, event, code=0):
     return callback(code, message, ctypes.addressof(event))
 
 
-def test_hook_callback_dispatches_controller_methods_off_callback_thread():
+def test_hook_callback_only_performs_bounded_admission_on_callback_thread():
     class ThreadRecordingController(Controller):
         def __init__(self):
             super().__init__()
@@ -433,7 +437,7 @@ def test_hook_callback_dispatches_controller_methods_off_callback_thread():
             self.down_called.set()
             return True
 
-        def space_up(self):
+        def space_up(self, _release_target=None):
             self.thread_ids.append(get_ident())
             self.calls.append("up")
             self.up_called.set()
@@ -452,7 +456,8 @@ def test_hook_callback_dispatches_controller_methods_off_callback_thread():
     assert controller.up_called.wait(timeout=1)
 
     assert controller.calls == ["down", "up"]
-    assert all(thread_id != callback_thread for thread_id in controller.thread_ids)
+    assert controller.thread_ids[0] == callback_thread
+    assert controller.thread_ids[1] != callback_thread
     hook.uninstall()
 
 
@@ -472,29 +477,24 @@ def test_hook_callback_does_not_construct_or_start_a_timer(monkeypatch):
     hook.uninstall()
 
 
-def test_elapsed_hold_is_ordered_before_up_when_down_handler_is_slow():
-    class SlowDownController(Controller):
-        def __init__(self):
-            super().__init__()
-            self.down_started = Event()
-            self.release_down = Event()
-
-        def space_down(self):
-            self.calls.append("down")
-            self.down_started.set()
-            assert self.release_down.wait(timeout=1)
-            return True
-
+def test_elapsed_hold_is_ordered_before_up_when_dispatcher_is_delayed():
     user32 = FakeUser32()
-    controller = SlowDownController()
+    controller = Controller()
     hook = WindowsKeyboardHook(controller, hold_ms=0, user32=user32)
     hook.install()
     callback = user32.SetWindowsHookExW.calls[0][1]
-    assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 1
-    assert controller.down_started.wait(timeout=1)
+    worker_blocked = Event()
+    release_worker = Event()
 
+    def block_worker():
+        worker_blocked.set()
+        assert release_worker.wait(timeout=1)
+
+    hook._dispatcher.submit(block_worker)
+    assert worker_blocked.wait(timeout=1)
+    assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 1
     assert call_hook(callback, 0x0101, keyboard_event(0x20)) == 1
-    controller.release_down.set()
+    release_worker.set()
     hook.uninstall()
 
     assert controller.calls == ["down", "hold", "up"]
@@ -534,6 +534,57 @@ def test_text_injector_raises_when_send_input_inserts_only_part_of_batch():
         WindowsTextInjector(user32=user32).type_text("AB")
 
     assert caught.value.errno == 5
+
+
+def test_foreground_window_returns_a_stable_testable_handle_token():
+    """Fails if focus identity remains coupled to controller tests or UI automation."""
+    user32 = FakeUser32()
+    user32.GetForegroundWindow.implementation = lambda: 0xCAFE
+
+    foreground = windows_input.WindowsForegroundWindow(user32=user32)
+
+    assert foreground.current_token() == 0xCAFE
+    user32.GetForegroundWindow.implementation = lambda: 0
+    assert foreground.current_token() is None
+
+
+def test_hook_captures_release_target_before_queued_up_handler_runs():
+    """Fails if focus is sampled later by a delayed dispatcher worker."""
+    class TargetController(Controller):
+        def __init__(self):
+            super().__init__()
+            self.target = "editor"
+            self.release_targets = []
+
+        def capture_target(self):
+            return self.target
+
+        def space_up(self, release_target=None):
+            self.release_targets.append(release_target)
+            return super().space_up(release_target)
+
+    controller = TargetController()
+    user32 = FakeUser32()
+    hook = WindowsKeyboardHook(controller, hold_ms=10_000, user32=user32)
+    hook.install()
+    callback = user32.SetWindowsHookExW.calls[0][1]
+    worker_blocked = Event()
+    release_worker = Event()
+
+    def block_worker():
+        worker_blocked.set()
+        assert release_worker.wait(timeout=1)
+
+    hook._dispatcher.submit(block_worker)
+    assert worker_blocked.wait(timeout=1)
+    assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 1
+    assert call_hook(callback, 0x0101, keyboard_event(0x20)) == 1
+    controller.target = "chat"
+    release_worker.set()
+    hook._dispatcher.wait_idle()
+
+    assert controller.release_targets == ["editor"]
+    hook.uninstall()
 
 
 @pytest.mark.parametrize(
@@ -579,7 +630,65 @@ def test_hook_passes_an_unmatched_physical_space_up():
     hook.uninstall()
 
 
-def test_hook_contains_down_handler_failure_and_balances_key_up():
+def test_busy_press_cannot_become_eligible_after_dispatcher_reaches_ready():
+    """Fails if admission uses worker-time state instead of physical-event state."""
+    class Recorder:
+        def __init__(self):
+            self.calls = []
+
+        def start(self):
+            self.calls.append("start")
+
+    class Injector:
+        def __init__(self):
+            self.text = []
+
+        def type_text(self, text):
+            self.text.append(text)
+
+    class Transcriber:
+        def transcribe(self, _audio):
+            return ""
+
+    class View:
+        def show(self, _state, _detail=None):
+            pass
+
+    recorder = Recorder()
+    injector = Injector()
+    controller = PushToTalkController(
+        recorder, Transcriber(), injector, View(), lambda function: function()
+    )
+    user32 = FakeUser32()
+    hook = WindowsKeyboardHook(controller, hold_ms=10_000, user32=user32)
+    hook.install()
+    callback = user32.SetWindowsHookExW.calls[0][1]
+    worker_blocked = Event()
+    release_worker = Event()
+
+    def block_worker():
+        worker_blocked.set()
+        assert release_worker.wait(timeout=1)
+
+    hook._dispatcher.submit(block_worker)
+    assert worker_blocked.wait(timeout=1)
+    with controller._lock:
+        controller.state = ControllerState.TRANSCRIBING
+
+    assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 1
+    assert call_hook(callback, 0x0101, keyboard_event(0x20)) == 1
+    with controller._lock:
+        controller.state = ControllerState.READY
+    release_worker.set()
+    hook._dispatcher.wait_idle()
+
+    assert recorder.calls == []
+    assert injector.text == []
+    assert controller.state is ControllerState.READY
+    hook.uninstall()
+
+
+def test_hook_reports_admission_failure_and_passes_the_unclaimed_press_through():
     class FailingDownController(Controller):
         def space_down(self):
             self.calls.append("down")
@@ -595,11 +704,11 @@ def test_hook_contains_down_handler_failure_and_balances_key_up():
     user32.PostThreadMessageW.implementation = (
         lambda *_args: (error_reported.set(), 1)[1]
     )
-    assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 1
-    assert call_hook(callback, 0x0101, keyboard_event(0x20)) == 1
+    assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 77
+    assert call_hook(callback, 0x0101, keyboard_event(0x20)) == 77
     assert error_reported.wait(timeout=1)
     hook.uninstall()
-    assert controller.calls == ["down", "up"]
+    assert controller.calls == ["down"]
 
 
 def test_hook_key_up_does_not_wait_for_in_flight_controller_hold_work():
@@ -617,7 +726,7 @@ def test_hook_key_up_does_not_wait_for_in_flight_controller_hold_work():
                 self.hold_started.set()
                 assert self.release_hold.wait(timeout=1)
 
-        def space_up(self):
+        def space_up(self, _release_target=None):
             with self.lock:
                 self.calls.append("up")
                 self.up_finished.set()
@@ -818,7 +927,7 @@ def test_callback_exception_is_reported_by_message_loop():
     hook.install()
 
     callback = user32.SetWindowsHookExW.calls[0][1]
-    assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 1
+    assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 77
     assert error_reported.wait(timeout=1)
     assert user32.PostThreadMessageW.calls == [
         (get_native_id(), windows_input._WM_HOOK_ERROR, 0, 0)
@@ -900,7 +1009,7 @@ def test_post_thread_message_failure_is_preserved_with_callback_error():
     hook.install()
     callback = user32.SetWindowsHookExW.calls[0][1]
 
-    assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 1
+    assert call_hook(callback, 0x0100, keyboard_event(0x20)) == 77
     assert wake_failed.wait(timeout=1)
     with pytest.raises(RuntimeError, match="hook callback failed") as caught:
         hook.run_message_loop()

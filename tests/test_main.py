@@ -34,6 +34,38 @@ def test_startup_error_is_printed_and_returns_nonzero(capsys):
     assert "本地模型不存在" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("failure_stage", ["startup", "run"])
+def test_main_labels_failure_stage_and_preserves_explicit_cause_chain(
+    failure_stage, capsys
+):
+    """Fails if a hook/construction wrapper hides its actionable inner exception."""
+    def raise_wrapped():
+        try:
+            raise OSError("inner device failure")
+        except OSError as cause:
+            raise RuntimeError("outer lifecycle failure") from cause
+
+    class App:
+        def run(self):
+            raise_wrapped()
+
+        def close(self):
+            pass
+
+    factory = (
+        (lambda _config: raise_wrapped())
+        if failure_stage == "startup"
+        else (lambda _config: App())
+    )
+
+    assert main([], app_factory=factory) == 1
+    output = capsys.readouterr().err
+    expected_label = "启动失败" if failure_stage == "startup" else "运行失败"
+    assert expected_label in output
+    assert "outer lifecycle failure" in output
+    assert "inner device failure" in output
+
+
 @pytest.mark.parametrize(
     ("run_error", "expected_code", "expected_run_message"),
     [
@@ -114,6 +146,7 @@ def test_build_app_validates_microphone_loads_offline_model_and_uses_one_worker(
         def __init__(self, model, device):
             events.append(("transcriber", model, device))
             self.selected_device = "cpu"
+            self.fallback_reason = "CUDA driver mismatch"
 
         def load(self):
             events.append(("transcriber.load",))
@@ -132,9 +165,17 @@ def test_build_app_validates_microphone_loads_offline_model_and_uses_one_worker(
         def __init__(self):
             events.append(("injector",))
 
+    class Foreground:
+        def __init__(self):
+            events.append(("foreground",))
+
     class Controller:
-        def __init__(self, recorder, transcriber, injector, view, submit):
-            events.append(("controller", recorder, transcriber, injector, view))
+        def __init__(
+            self, recorder, transcriber, injector, view, submit, *, foreground
+        ):
+            events.append(
+                ("controller", recorder, transcriber, injector, view, foreground)
+            )
             self.submit = submit
 
     class Hook:
@@ -150,6 +191,7 @@ def test_build_app_validates_microphone_loads_offline_model_and_uses_one_worker(
     monkeypatch.setattr(main_module, "WhisperTranscriber", Transcriber)
     monkeypatch.setattr(main_module, "ThreadPoolExecutor", Executor)
     monkeypatch.setattr(main_module, "WindowsTextInjector", Injector)
+    monkeypatch.setattr(main_module, "WindowsForegroundWindow", Foreground)
     monkeypatch.setattr(main_module, "PushToTalkController", Controller)
     monkeypatch.setattr(main_module, "WindowsKeyboardHook", Hook)
     monkeypatch.setattr(main_module, "WindowsConsoleQuitHandler", ConsoleHandler)
@@ -172,9 +214,10 @@ def test_build_app_validates_microphone_loads_offline_model_and_uses_one_worker(
     assert events[0] == ("view", "正在加载模型", None)
     assert ("check_input", {"device": 7, "channels": 1, "samplerate": 16000}) in events
     assert events.index(("transcriber.load",)) < events.index(
-        ("view", "CPU 模式可能较慢", None)
+        ("view", "CUDA 加载失败，已回退 CPU", "CUDA driver mismatch")
     )
     assert ("executor", 1, "transcriber") in events
+    assert ("foreground",) in events
     hook_event = next(event for event in events if event[0] == "hook")
     assert hook_event[2] == 450
 
