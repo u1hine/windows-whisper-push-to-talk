@@ -17,3 +17,10 @@ Commit: `e9a806b` (`feat: record whisper-ready microphone audio`)
 - Callback data is copied while under a lock, so SoundDevice-owned buffers cannot be reused underneath the recorder.
 - Stream ownership is taken atomically; stop always closes the stream even if stopping raises, and lifecycle operations are serialized for backend-thread calls.
 - No unrelated files were changed.
+
+## Round 1 review fixes
+
+- Duplicate `start()` is now rejected with `RuntimeError("recorder is already running")`; the active stream remains owned and old callbacks cannot enter a replacement session.
+- Added coverage for duplicate-start rejection, startup failure cleanup/retry, and a callback completing concurrently with `stop()`.
+- Related: `\.venv\Scripts\python.exe -m pytest tests\test_audio.py -v` — 5 passed.
+- Full: `\.venv\Scripts\python.exe -m pytest -v` — 16 passed.

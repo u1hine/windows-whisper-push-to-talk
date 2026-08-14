@@ -27,6 +27,8 @@ class AudioRecorder:
     def start(self) -> None:
         """Start a fresh recording."""
         with self._lifecycle_lock:
+            if self._stream is not None:
+                raise RuntimeError("recorder is already running")
             with self._lock:
                 self._blocks = []
             stream = self.stream_factory(
