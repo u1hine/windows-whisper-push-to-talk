@@ -60,7 +60,12 @@ class PushToTalkController:
         with self._lock:
             if self.state is not ControllerState.PENDING:
                 return
-            self.recorder.start()
+            try:
+                self.recorder.start()
+            except Exception as exc:
+                self.state = ControllerState.READY
+                self.view.show("错误", str(exc))
+                return
             self.state = ControllerState.RECORDING
             self.view.show("录音中")
 
@@ -97,6 +102,7 @@ class PushToTalkController:
                     self.state = ControllerState.READY
 
     def _transcribe(self, audio: np.ndarray) -> None:
+        text = ""
         try:
             self.view.show("正在识别")
             text = self.transcriber.transcribe(audio).strip()
@@ -107,10 +113,17 @@ class PushToTalkController:
                     self.injector.type_text(text)
                 self.view.show("准备就绪", text or "未识别到文字")
         except Exception as exc:
-            self.view.show("错误", str(exc))
+            detail = str(exc)
+            if text:
+                detail = f"{detail}；识别结果：{text}"
+            self.view.show("错误", detail)
 
-    def close(self) -> None:
+    def begin_stopping(self) -> None:
+        """Prevent new work and suppress results during application shutdown."""
         with self._lock:
             self.state = ControllerState.STOPPING
-            if hasattr(self.recorder, "close"):
-                self.recorder.close()
+
+    def close(self) -> None:
+        self.begin_stopping()
+        if hasattr(self.recorder, "close"):
+            self.recorder.close()

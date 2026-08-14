@@ -155,3 +155,84 @@ def test_submit_failure_recovers_to_ready_and_reports_error():
     controller.space_up()
     assert controller.state is ControllerState.READY
     assert view.states[-1] == ("错误", "executor closed")
+
+
+def test_recorder_start_error_returns_to_ready_and_reports_error():
+    recorder, injector, view = Recorder(), Injector(), View()
+
+    def fail_start():
+        raise RuntimeError("麦克风启动失败")
+
+    recorder.start = fail_start
+    controller = PushToTalkController(
+        recorder, Transcriber(), injector, view, lambda function: function()
+    )
+
+    controller.space_down()
+    controller.hold_elapsed()
+
+    assert controller.state is ControllerState.READY
+    assert view.states[-1] == ("错误", "麦克风启动失败")
+
+
+def test_recorder_stop_error_returns_to_ready_and_reports_error():
+    recorder, injector, view = Recorder(), Injector(), View()
+
+    def fail_stop():
+        raise RuntimeError("麦克风停止失败")
+
+    recorder.stop = fail_stop
+    controller = PushToTalkController(
+        recorder, Transcriber(), injector, view, lambda function: function()
+    )
+
+    controller.space_down()
+    controller.hold_elapsed()
+    controller.space_up()
+
+    assert controller.state is ControllerState.READY
+    assert view.states[-1] == ("错误", "麦克风停止失败")
+
+
+def test_transcription_error_returns_to_ready_and_reports_error():
+    recorder, injector, view = Recorder(), Injector(), View()
+
+    def fail_transcription(_audio):
+        raise RuntimeError("推理失败")
+
+    transcriber = Transcriber()
+    transcriber.transcribe = fail_transcription
+    controller = PushToTalkController(
+        recorder, transcriber, injector, view, lambda function: function()
+    )
+
+    controller.space_down()
+    controller.hold_elapsed()
+    controller.space_up()
+
+    assert controller.state is ControllerState.READY
+    assert view.states[-1] == ("错误", "推理失败")
+
+
+def test_injection_error_reports_the_recognized_text_for_manual_recovery():
+    recorder, injector, view = Recorder(), Injector(), View()
+
+    def fail_injection(_text):
+        raise OSError("SendInput failed")
+
+    injector.type_text = fail_injection
+    transcriber = Transcriber()
+    transcriber.transcribe = lambda _audio: "测试文本"
+    controller = PushToTalkController(
+        recorder, transcriber, injector, view, lambda function: function()
+    )
+
+    controller.space_down()
+    controller.hold_elapsed()
+    controller.space_up()
+
+    assert controller.state is ControllerState.READY
+    assert view.states[-1] == (
+        "错误",
+        "SendInput failed；识别结果：测试文本",
+    )
