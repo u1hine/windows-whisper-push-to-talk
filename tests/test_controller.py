@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
@@ -391,6 +392,37 @@ def test_background_stop_error_with_unreleased_stream_keeps_controller_fail_clos
         "错误",
         "stop failed；致命清理错误：无法确认录音资源已释放（close failed）",
     )
+
+
+@pytest.mark.parametrize("failure_point", ["start", "stop"])
+def test_grouped_recorder_failure_keeps_each_actionable_error(failure_point):
+    """Fails if ExceptionGroup is rendered only as an opaque sub-exception count."""
+    recorder, injector, view = Recorder(), Injector(), View()
+    recorder.is_released = False
+    grouped_error = ExceptionGroup(
+        "录音后端失败",
+        [RuntimeError(f"{failure_point} failed"), RuntimeError("initial close failed")],
+    )
+    setattr(
+        recorder,
+        failure_point,
+        lambda: (_ for _ in ()).throw(grouped_error),
+    )
+    recorder.close = lambda: (_ for _ in ()).throw(RuntimeError("retry close failed"))
+    controller = PushToTalkController(
+        recorder, Transcriber(), injector, view, lambda function: function()
+    )
+
+    controller.space_down()
+    controller.hold_elapsed()
+    if failure_point == "stop":
+        controller.space_up()
+
+    assert controller.state is ControllerState.STOPPING
+    detail = view.states[-1][1]
+    assert f"{failure_point} failed" in detail
+    assert "initial close failed" in detail
+    assert "retry close failed" in detail
 
 
 def test_transcription_injects_when_release_window_is_still_foreground():

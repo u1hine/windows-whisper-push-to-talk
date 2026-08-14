@@ -13,6 +13,7 @@ import sounddevice as sd
 from push_to_talk.audio import AudioRecorder, list_input_devices
 from push_to_talk.config import AppConfig, parse_args
 from push_to_talk.controller import PushToTalkController
+from push_to_talk.errors import format_error
 from push_to_talk.status import ConsoleStatusView
 from push_to_talk.transcriber import WhisperTranscriber
 from push_to_talk.windows_input import (
@@ -30,29 +31,6 @@ _CONSOLE_HANDLER_ROUTINE = _WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
 
 def _last_error(function: str) -> OSError:
     return OSError(ctypes.get_last_error(), f"{function} failed")
-
-
-def _format_error(
-    error: BaseException, seen: set[int] | None = None
-) -> str:
-    seen = set() if seen is None else seen
-    identity = id(error)
-    if identity in seen:
-        return "（异常链循环）"
-    seen.add(identity)
-
-    if isinstance(error, BaseExceptionGroup):
-        details = "; ".join(_format_error(item, seen) for item in error.exceptions)
-        message = f"{error.message}：{details}"
-    else:
-        message = str(error)
-
-    cause = error.__cause__
-    if cause is None and not error.__suppress_context__:
-        cause = error.__context__
-    if cause is not None and id(cause) not in seen:
-        message = f"{message}；原因：{_format_error(cause, seen)}"
-    return message
 
 
 class WindowsConsoleQuitHandler:
@@ -257,14 +235,14 @@ def main(
     except KeyboardInterrupt:
         exit_code = 0
     except Exception as exc:
-        print(f"{failure_stage}失败：{_format_error(exc)}", file=sys.stderr)
+        print(f"{failure_stage}失败：{format_error(exc)}", file=sys.stderr)
         exit_code = 1
     finally:
         if app is not None:
             try:
                 app.close()
             except BaseException as exc:
-                print(f"清理失败：{_format_error(exc)}", file=sys.stderr)
+                print(f"清理失败：{format_error(exc)}", file=sys.stderr)
                 exit_code = 1
     return exit_code
 

@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 import torch
+import weakref
 
 from push_to_talk.transcriber import WhisperTranscriber
 
@@ -156,3 +157,38 @@ def test_explicit_cuda_load_failure_is_not_retried_on_cpu(monkeypatch):
     assert transcriber.processor is None
     assert transcriber.model is None
 
+
+def test_auto_releases_failed_cuda_model_before_emptying_cache(monkeypatch):
+    """Fails if the caught migration traceback retains the partial CUDA model."""
+    cuda_model_ref = None
+    released_at_empty_cache = []
+
+    class FailingCudaModel(Model):
+        def to(self, _device):
+            raise RuntimeError("migration failed")
+
+    def model_factory(_name, **kwargs):
+        nonlocal cuda_model_ref
+        if kwargs["dtype"] is torch.float16:
+            model = FailingCudaModel()
+            cuda_model_ref = weakref.ref(model)
+            return model
+        return Model()
+
+    def empty_cache():
+        assert cuda_model_ref is not None
+        released_at_empty_cache.append(cuda_model_ref() is None)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
+    transcriber = WhisperTranscriber(
+        "openai/whisper-base",
+        "auto",
+        lambda *_args, **_kwargs: Processor(),
+        model_factory,
+    )
+
+    transcriber.load()
+
+    assert released_at_empty_cache == [True]
+    assert transcriber.selected_device == "cpu"

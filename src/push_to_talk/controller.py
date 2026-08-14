@@ -6,6 +6,8 @@ from typing import Callable, Protocol
 
 import numpy as np
 
+from push_to_talk.errors import format_error
+
 
 class ControllerState(Enum):
     READY = auto()
@@ -91,7 +93,8 @@ class PushToTalkController:
                     ControllerState.READY if released else ControllerState.STOPPING
                 )
                 self.view.show(
-                    "错误", self._cleanup_detail(str(exc), cleanup_errors, released)
+                    "错误",
+                    self._cleanup_detail(format_error(exc), cleanup_errors, released),
                 )
                 return
             self.state = ControllerState.RECORDING
@@ -115,23 +118,26 @@ class PushToTalkController:
         try:
             self.submit(lambda: self._stop_and_transcribe(release_target))
         except Exception as exc:
-            cleanup_errors: list[str] = []
+            cleanup_errors: list[BaseException] = []
             recorder_released = False
             try:
                 self.recorder.stop()
                 reported = self._reported_release_state()
                 recorder_released = True if reported is None else reported
             except Exception as stop_error:
-                cleanup_errors.append(str(stop_error))
+                cleanup_errors.append(stop_error)
                 recorder_released, close_errors = self._ensure_recorder_released()
-                cleanup_errors.extend(str(error) for error in close_errors)
+                cleanup_errors.extend(close_errors)
             with self._lock:
                 if not recorder_released:
                     self.state = ControllerState.STOPPING
                 elif self.state is ControllerState.TRANSCRIBING:
                     self.state = ControllerState.READY
-            detail = str(exc)
-            failures = "; ".join(cleanup_errors)
+            detail = format_error(exc)
+            failures = "; ".join(
+                format_error(error, include_implicit_context=False)
+                for error in cleanup_errors
+            )
             if not recorder_released:
                 detail = (
                     f"{detail}；致命清理错误："
@@ -155,7 +161,8 @@ class PushToTalkController:
                     ControllerState.READY if released else ControllerState.STOPPING
                 )
             self.view.show(
-                "错误", self._cleanup_detail(str(exc), cleanup_errors, released)
+                "错误",
+                self._cleanup_detail(format_error(exc), cleanup_errors, released),
             )
             return
 
@@ -190,7 +197,7 @@ class PushToTalkController:
                     self.injector.type_text(text)
                 self.view.show("准备就绪", text or "未识别到文字")
         except Exception as exc:
-            detail = str(exc)
+            detail = format_error(exc)
             if text:
                 detail = f"{detail}；识别结果：{text}"
             self.view.show("错误", detail)
@@ -219,7 +226,10 @@ class PushToTalkController:
     def _cleanup_detail(
         primary: str, cleanup_errors: list[BaseException], released: bool
     ) -> str:
-        failures = "; ".join(str(error) for error in cleanup_errors)
+        failures = "; ".join(
+            format_error(error, include_implicit_context=False)
+            for error in cleanup_errors
+        )
         if not released:
             reason = failures or "recorder 报告录音资源仍未释放"
             return f"{primary}；致命清理错误：无法确认录音资源已释放（{reason}）"

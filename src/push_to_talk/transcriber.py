@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from collections.abc import Callable
 from typing import Any
 
@@ -51,11 +52,13 @@ class WhisperTranscriber:
         except Exception as cuda_error:
             self.processor = None
             self.model = None
-            cleanup_error = self._empty_cuda_cache()
             if self.requested_device == "cuda":
                 raise
 
             self.fallback_reason = str(cuda_error)
+            cuda_error.__traceback__ = None
+            gc.collect()
+            cleanup_error = self._empty_cuda_cache()
             if cleanup_error is not None:
                 self.fallback_reason += f"；CUDA 缓存清理失败：{cleanup_error}"
             try:
