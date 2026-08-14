@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import ctypes
+import heapq
+import itertools
+import time
 from ctypes import wintypes
 from dataclasses import dataclass
-from threading import Condition, Lock, Timer, get_native_id
+from queue import Empty, Queue, SimpleQueue
+from threading import Condition, Event, Lock, Thread, Timer, get_native_id
 from typing import Callable, Protocol
 
 
@@ -177,34 +181,57 @@ def build_unicode_events(text: str) -> list[UnicodeEvent]:
 
 
 class HoldGate:
-    def __init__(self, hold_ms: int, on_hold: Callable[[], None]):
+    def __init__(
+        self,
+        hold_ms: int,
+        on_hold: Callable[[], None],
+        *,
+        schedule: Callable[[float, Callable[[], None]], object] | None = None,
+    ):
         self.seconds = hold_ms / 1000
         self.on_hold = on_hold
+        self._schedule = schedule or self._schedule_timer
         self._down = False
-        self._fired = False
+        self._fired_generation: int | None = None
+        self._elapsed_generations: set[int] = set()
         self._generation = 0
-        self._timer: Timer | None = None
+        self._timer: object | None = None
         self._in_flight = 0
         self._after_idle: list[Callable[[], None]] = []
         self._condition = Condition()
 
-    def key_down(self) -> None:
+    def key_down(self, started_at: float | None = None) -> None:
         with self._condition:
             if self._down:
                 return
             self._down = True
-            self._fired = False
+            self._fired_generation = None
             self._generation += 1
             generation = self._generation
-            self._timer = Timer(self.seconds, self._fire, (generation,))
-            self._timer.daemon = True
-            self._timer.start()
+            pressed_at = time.monotonic() if started_at is None else started_at
+            deadline = pressed_at + self.seconds
+            self._timer = self._schedule(
+                deadline, lambda: self._fire(generation)
+            )
+
+    @staticmethod
+    def _schedule_timer(deadline: float, callback: Callable[[], None]):
+        timer = Timer(max(0, deadline - time.monotonic()), callback)
+        timer.daemon = True
+        timer.start()
+        return timer
 
     def _fire(self, generation: int) -> None:
         with self._condition:
-            if not self._down or self._fired or generation != self._generation:
+            active = self._down and generation == self._generation
+            elapsed = generation in self._elapsed_generations
+            if (
+                (not active and not elapsed)
+                or generation == self._fired_generation
+            ):
                 return
-            self._fired = True
+            self._elapsed_generations.discard(generation)
+            self._fired_generation = generation
             self._in_flight += 1
         try:
             self.on_hold()
@@ -212,20 +239,21 @@ class HoldGate:
             self._finish_in_flight()
 
     def _finish_in_flight(self) -> None:
+        with self._condition:
+            self._in_flight -= 1
+            if self._in_flight:
+                self._condition.notify_all()
+                return
+            callbacks, self._after_idle = self._after_idle, []
+            self._condition.notify_all()
+
         callback_error: BaseException | None = None
-        while True:
-            with self._condition:
-                callbacks, self._after_idle = self._after_idle, []
-                if not callbacks:
-                    self._in_flight -= 1
-                    self._condition.notify_all()
-                    break
-            for callback in callbacks:
-                try:
-                    callback()
-                except BaseException as exc:
-                    if callback_error is None:
-                        callback_error = exc
+        for callback in callbacks:
+            try:
+                callback()
+            except BaseException as exc:
+                if callback_error is None:
+                    callback_error = exc
         if callback_error is not None:
             raise callback_error
 
@@ -236,11 +264,13 @@ class HoldGate:
 
     def key_up(self) -> None:
         with self._condition:
+            generation = self._generation
+            timer = self._timer
+            cancelled = True if timer is None else timer.cancel()
+            if cancelled is False:
+                self._elapsed_generations.add(generation)
             self._down = False
-            self._generation += 1
-            timer, self._timer = self._timer, None
-        if timer is not None:
-            timer.cancel()
+            self._timer = None
 
     def wait_for_idle(self) -> None:
         with self._condition:
@@ -253,6 +283,129 @@ class HoldGate:
                 return False
             self._after_idle.append(callback)
             return True
+
+
+class _DispatchHandle:
+    __slots__ = ("cancelled", "dispatched", "due")
+
+    def __init__(self, due: float):
+        self.cancelled = False
+        self.dispatched = False
+        self.due = due
+
+    def cancel(self) -> bool:
+        if self.dispatched:
+            return False
+        self.cancelled = True
+        return True
+
+
+class _Dispatcher:
+    def __init__(self, on_error: Callable[[BaseException], None]):
+        self._on_error = on_error
+        self._queue: list[tuple[float, int, _DispatchHandle, Callable[[], None]]] = []
+        self._commands: SimpleQueue[tuple[float, Callable[[], None]] | object] = (
+            SimpleQueue()
+        )
+        self._ready: Queue[Callable[[], None] | object] = Queue()
+        self._sequence = itertools.count()
+        self._stop = object()
+        self._scheduler_thread = Thread(
+            target=self._schedule_loop,
+            name="push-to-talk-windows-scheduler",
+            daemon=True,
+        )
+        self._worker_thread = Thread(
+            target=self._work_loop,
+            name="push-to-talk-windows-dispatcher",
+            daemon=True,
+        )
+        self._scheduler_thread.start()
+        self._worker_thread.start()
+
+    def submit(self, callback: Callable[[], None]) -> _DispatchHandle:
+        handle = _DispatchHandle(time.monotonic())
+        handle.dispatched = True
+        self._ready.put(callback)
+        return handle
+
+    def enqueue(
+        self, occurred_at: float, callback: Callable[[], None]
+    ) -> None:
+        self._commands.put((occurred_at, callback))
+
+    def call_at(
+        self, due: float, callback: Callable[[], None]
+    ) -> _DispatchHandle:
+        handle = _DispatchHandle(due)
+        heapq.heappush(
+            self._queue,
+            (due, next(self._sequence), handle, callback),
+        )
+        return handle
+
+    def wait_idle(self) -> None:
+        completed = Event()
+        self.enqueue(time.monotonic(), completed.set)
+        completed.wait()
+        self._ready.join()
+
+    def close(self) -> None:
+        self.wait_idle()
+        self._commands.put(self._stop)
+        self._scheduler_thread.join()
+        self._ready.put(self._stop)
+        self._worker_thread.join()
+
+    def _schedule_loop(self) -> None:
+        while True:
+            timeout = self._next_timeout()
+            try:
+                command = self._commands.get(timeout=timeout)
+            except Empty:
+                self._promote_due(time.monotonic())
+                continue
+            if command is self._stop:
+                return
+            occurred_at, callback = command
+            self._promote_due(occurred_at)
+            try:
+                callback()
+            except BaseException as exc:
+                self._safe_report(exc)
+
+    def _work_loop(self) -> None:
+        while True:
+            callback = self._ready.get()
+            try:
+                if callback is self._stop:
+                    return
+                callback()
+            except BaseException as exc:
+                self._safe_report(exc)
+            finally:
+                self._ready.task_done()
+
+    def _next_timeout(self) -> float | None:
+        while self._queue and self._queue[0][2].cancelled:
+            heapq.heappop(self._queue)
+        if not self._queue:
+            return None
+        return max(0, self._queue[0][0] - time.monotonic())
+
+    def _promote_due(self, now: float) -> None:
+        while self._queue and self._queue[0][0] <= now:
+            _due, _sequence, handle, callback = heapq.heappop(self._queue)
+            if handle.cancelled:
+                continue
+            handle.dispatched = True
+            self._ready.put(callback)
+
+    def _safe_report(self, error: BaseException) -> None:
+        try:
+            self._on_error(error)
+        except BaseException:
+            pass
 
 
 class WindowsTextInjector:
@@ -300,7 +453,9 @@ class WindowsKeyboardHook:
             if module_handle is None and uses_system_user32
             else module_handle
         )
-        self.hold_gate = HoldGate(hold_ms, self._guarded_hold_elapsed)
+        self._hold_ms = hold_ms
+        self.hold_gate: HoldGate | None = None
+        self._dispatcher: _Dispatcher | None = None
         self._hook_handle = None
         self.callback = None
         self._space_is_down = False
@@ -317,12 +472,22 @@ class WindowsKeyboardHook:
         self._user32.PeekMessageW(
             ctypes.byref(message), None, 0, 0, _PM_NOREMOVE
         )
+        dispatcher = _Dispatcher(self._best_effort_report)
+        self._dispatcher = dispatcher
+        self.hold_gate = HoldGate(
+            self._hold_ms,
+            self._guarded_hold_elapsed,
+            schedule=dispatcher.call_at,
+        )
         callback = _LOW_LEVEL_KEYBOARD_PROC(self._guarded_hook_proc)
         ctypes.set_last_error(0)
         hook_handle = self._user32.SetWindowsHookExW(
             WH_KEYBOARD_LL, callback, self._module_handle, 0
         )
         if not hook_handle:
+            dispatcher.close()
+            self._dispatcher = None
+            self.hold_gate = None
             self._install_thread_id = None
             raise _last_error("SetWindowsHookExW")
 
@@ -336,17 +501,20 @@ class WindowsKeyboardHook:
             raise RuntimeError("hook must be uninstalled on the installing thread")
 
         space_was_down = self._space_is_down
-        self.hold_gate.key_up()
-        self.hold_gate.wait_for_idle()
+        dispatcher = self._dispatcher
+        if self.hold_gate is None or dispatcher is None:
+            raise RuntimeError("installed hook dispatcher is unavailable")
         ctypes.set_last_error(0)
         if not self._user32.UnhookWindowsHookEx(self._hook_handle):
-            if space_was_down:
-                self.hold_gate.key_down()
             raise _last_error("UnhookWindowsHookEx")
 
         self._space_is_down = False
+        if space_was_down:
+            dispatcher.enqueue(time.monotonic(), self._finish_press)
+        dispatcher.close()
         self._hook_handle = None
         self.callback = None
+        self._dispatcher = None
 
     def _call_next(self, code: int, w_param: int, l_param: int) -> int:
         return self._user32.CallNextHookEx(
@@ -355,14 +523,38 @@ class WindowsKeyboardHook:
 
     def _guarded_hook_proc(self, code: int, w_param: int, l_param: int) -> int:
         try:
-            return self._hook_proc(code, w_param, l_param)
-        except BaseException as exc:
-            self._report_callback_error(exc)
-            return self._call_next(code, w_param, l_param)
+            try:
+                return self._hook_proc(code, w_param, l_param)
+            except BaseException as exc:
+                self._best_effort_report(exc)
+                try:
+                    return self._call_next(code, w_param, l_param)
+                except BaseException as chain_error:
+                    self._best_effort_report(
+                        BaseExceptionGroup(
+                            "hook processing and CallNextHookEx failed",
+                            [exc, chain_error],
+                        )
+                    )
+                    return 0
+        except BaseException:
+            return 0
+
+    def _best_effort_report(self, error: BaseException) -> None:
+        try:
+            self._report_callback_error(error)
+        except BaseException:
+            pass
 
     def _guarded_hold_elapsed(self) -> None:
         try:
             self._controller.hold_elapsed()
+        except BaseException as exc:
+            self._report_callback_error(exc)
+
+    def _guarded_space_down(self) -> None:
+        try:
+            self._controller.space_down()
         except BaseException as exc:
             self._report_callback_error(exc)
 
@@ -371,6 +563,22 @@ class WindowsKeyboardHook:
             self._controller.space_up()
         except BaseException as exc:
             self._report_callback_error(exc)
+
+    def _begin_press(self, occurred_at: float) -> None:
+        dispatcher = self._dispatcher
+        hold_gate = self.hold_gate
+        if dispatcher is None or hold_gate is None:
+            raise RuntimeError("keyboard hook dispatcher is unavailable")
+        dispatcher.submit(self._guarded_space_down)
+        hold_gate.key_down(occurred_at)
+
+    def _finish_press(self) -> None:
+        dispatcher = self._dispatcher
+        hold_gate = self.hold_gate
+        if dispatcher is None or hold_gate is None:
+            raise RuntimeError("keyboard hook dispatcher is unavailable")
+        hold_gate.key_up()
+        dispatcher.submit(self._guarded_space_up)
 
     def _report_callback_error(self, error: BaseException) -> None:
         with self._error_lock:
@@ -403,18 +611,25 @@ class WindowsKeyboardHook:
 
         if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
             if not self._space_is_down:
-                self._controller.space_down()
-                self.hold_gate.key_down()
                 self._space_is_down = True
+                dispatcher = self._dispatcher
+                if dispatcher is None:
+                    raise RuntimeError("keyboard hook dispatcher is unavailable")
+                occurred_at = time.monotonic()
+                dispatcher.enqueue(
+                    occurred_at,
+                    lambda: self._begin_press(occurred_at),
+                )
             return 1
 
         if w_param in (WM_KEYUP, WM_SYSKEYUP):
             if not self._space_is_down:
                 return self._call_next(code, w_param, l_param)
-            self.hold_gate.key_up()
+            dispatcher = self._dispatcher
+            if dispatcher is None:
+                raise RuntimeError("keyboard hook dispatcher is unavailable")
             self._space_is_down = False
-            if not self.hold_gate.defer_until_idle(self._guarded_space_up):
-                self._controller.space_up()
+            dispatcher.enqueue(time.monotonic(), self._finish_press)
             return 1
 
         return self._call_next(code, w_param, l_param)
